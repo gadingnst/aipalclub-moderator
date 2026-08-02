@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AipalClub WA Auto-Kick Dashboard</title>
+  <style>
+    :root {
+      --bg-color: #0f172a;
+      --card-bg: #1e293b;
+      --text-color: #f8fafc;
+      --text-muted: #94a3b8;
+      --primary: #3b82f6;
+      --success: #22c55e;
+      --danger: #ef4444;
+      --warning: #f59e0b;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background-color: var(--bg-color);
+      color: var(--text-color);
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      margin: 0;
+      padding: 20px;
+    }
+    .card {
+      background-color: var(--card-bg);
+      padding: 32px;
+      border-radius: 16px;
+      box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.3);
+      width: 100%;
+      max-width: 420px;
+      text-align: center;
+    }
+    h1 {
+      font-size: 1.5rem;
+      margin-top: 0;
+      margin-bottom: 8px;
+      color: #fff;
+    }
+    p.subtitle {
+      color: var(--text-muted);
+      font-size: 0.9rem;
+      margin-bottom: 24px;
+    }
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 20px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin-bottom: 24px;
+    }
+    .status-connecting { background-color: rgba(245, 158, 11, 0.2); color: var(--warning); }
+    .status-qr { background-color: rgba(59, 130, 246, 0.2); color: var(--primary); }
+    .status-connected { background-color: rgba(34, 197, 94, 0.2); color: var(--success); }
+    .status-disconnected { background-color: rgba(239, 68, 68, 0.2); color: var(--danger); }
+    
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background-color: currentColor;
+    }
+
+    .qr-container {
+      background-color: #fff;
+      padding: 16px;
+      border-radius: 12px;
+      display: inline-block;
+      margin-bottom: 16px;
+      min-width: 250px;
+      min-height: 250px;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    }
+    .qr-container img {
+      width: 250px;
+      height: 250px;
+      display: block;
+    }
+    .info-box {
+      background-color: rgba(255, 255, 255, 0.05);
+      border-radius: 10px;
+      padding: 16px;
+      margin-top: 16px;
+      text-align: left;
+      font-size: 0.88rem;
+    }
+    .info-box div {
+      margin-bottom: 6px;
+    }
+    .info-box div:last-child {
+      margin-bottom: 0;
+    }
+    .info-label {
+      color: var(--text-muted);
+    }
+    .spinner {
+      border: 3px solid rgba(255,255,255,0.1);
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      border-left-color: var(--primary);
+      animation: spin 1s linear infinite;
+      margin: 100px auto;
+    }
+    @keyframes spin {
+      0% { transform: rotate(0deg); }
+      100% { transform: rotate(360deg); }
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>🛡️ WA Auto-Kick Moderator</h1>
+    <p class="subtitle">AipalClub Group Anti-Link Protection</p>
+
+    <div id="statusBadge" class="status-badge status-connecting">
+      <span class="status-dot"></span>
+      <span id="statusText">Connecting...</span>
+    </div>
+
+    <div id="qrSection">
+      <div class="qr-container" id="qrContainer">
+        <div class="spinner"></div>
+      </div>
+      <p style="font-size: 0.85rem; color: var(--text-muted);">Open WhatsApp on your phone > Linked Devices > Link a Device</p>
+    </div>
+
+    <div id="connectedSection" style="display: none;">
+      <div style="font-size: 3rem; margin-bottom: 12px;">✅</div>
+      <h3 style="margin: 0 0 8px 0; color: var(--success);">Connected & Active</h3>
+      <p style="font-size: 0.88rem; color: var(--text-muted); margin-bottom: 16px;">Auto-Moderator is running and scanning for links in all groups.</p>
+      
+      <div class="info-box">
+        <div><span class="info-label">Bot ID:</span> <span id="botId">-</span></div>
+        <div><span class="info-label">Status:</span> <span style="color: var(--success);">Monitoring Groups</span></div>
+        <div><span class="info-label">Policy:</span> Auto-Delete Link & Kick Sender</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const statusBadge = document.getElementById('statusBadge');
+    const statusText = document.getElementById('statusText');
+    const qrSection = document.getElementById('qrSection');
+    const qrContainer = document.getElementById('qrContainer');
+    const connectedSection = document.getElementById('connectedSection');
+    const botId = document.getElementById('botId');
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}`;
+    const ws = new WebSocket(wsUrl);
+
+    ws.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      if (data.type === 'status') {
+        updateUI(data);
+      }
+    };
+
+    function updateUI(data) {
+      statusBadge.className = 'status-badge status-' + data.status;
+      statusText.textContent = data.status;
+
+      if (data.status === 'qr' && data.qr) {
+        qrSection.style.display = 'block';
+        connectedSection.style.display = 'none';
+        qrContainer.innerHTML = `<img src="${data.qr}" alt="Scan QR Code" />`;
+      } else if (data.status === 'connected') {
+        qrSection.style.display = 'none';
+        connectedSection.style.display = 'block';
+        if (data.user) {
+          botId.textContent = data.user.id || data.user.name || 'Connected';
+        }
+      } else if (data.status === 'connecting') {
+        qrSection.style.display = 'block';
+        connectedSection.style.display = 'none';
+        qrContainer.innerHTML = `<div class="spinner"></div>`;
+      } else if (data.status === 'disconnected') {
+        qrSection.style.display = 'block';
+        connectedSection.style.display = 'none';
+        qrContainer.innerHTML = `<p style="color: var(--danger); padding: 40px 10px;">Disconnected.<br>Reconnecting...</p>`;
+      }
+    }
+  </script>
+</body>
+</html>

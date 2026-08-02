@@ -1,0 +1,141 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aipalclub-bots
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: wa-autokick-session-pvc
+  namespace: aipalclub-bots
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: wa-autokick-bot-isolation
+  namespace: aipalclub-bots
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 3000
+  egress:
+    # DNS Resolution
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Internet access (HTTP/HTTPS & WA WebSocket 5222)
+    - ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 5222
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wa-autokick-bot
+  namespace: aipalclub-bots
+  labels:
+    app: wa-autokick-bot
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: wa-autokick-bot
+  template:
+    metadata:
+      labels:
+        app: wa-autokick-bot
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: kube-worker-1
+      containers:
+        - name: wa-autokick-bot
+          image: aipalclub-moderator:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3000
+              name: http
+          envFrom:
+            - secretRef:
+                name: wa-autokick-secret
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "100m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          volumeMounts:
+            - name: session-data
+              mountPath: /app/session
+            - name: code-volume
+              mountPath: /app/server.js
+              subPath: server.js
+      volumes:
+        - name: session-data
+          persistentVolumeClaim:
+            claimName: wa-autokick-session-pvc
+        - name: code-volume
+          configMap:
+            name: wa-autokick-code
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: wa-autokick-bot-service
+  namespace: aipalclub-bots
+spec:
+  type: ClusterIP
+  selector:
+    app: wa-autokick-bot
+  ports:
+    - name: http
+      port: 3000
+      targetPort: 3000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: wa-autokick-bot-ingress
+  namespace: aipalclub-bots
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - aipalclub-bot.nouverse.tech
+      secretName: nouverse-tls
+  rules:
+    - host: aipalclub-bot.nouverse.tech
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: wa-autokick-bot-service
+                port:
+                  number: 3000
