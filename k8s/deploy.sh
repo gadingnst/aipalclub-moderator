@@ -6,9 +6,9 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
 ENV_FILE="$PROJECT_DIR/.env"
 NAMESPACE="aipalclub-bots"
-SECRET_NAME="wa-autokick-secret"
-CONFIGMAP_NAME="wa-autokick-code"
-DEPLOYMENT_NAME="wa-autokick-bot"
+SECRET_NAME="aipalclub-moderator-secret"
+CONFIGMAP_NAME="aipalclub-moderator-code"
+DEPLOYMENT_NAME="aipalclub-moderator"
 
 if [ ! -f "$ENV_FILE" ]; then
     echo "❌ Error: .env file not found at $ENV_FILE"

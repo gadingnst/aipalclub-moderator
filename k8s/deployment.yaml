@@ -6,7 +6,7 @@ metadata:
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: wa-autokick-session-pvc
+  name: aipalclub-moderator-session-pvc
   namespace: aipalclub-bots
 spec:
   accessModes:
@@ -18,7 +18,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: wa-autokick-bot-isolation
+  name: aipalclub-moderator-isolation
   namespace: aipalclub-bots
 spec:
   podSelector: {}
@@ -52,26 +52,26 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: wa-autokick-bot
+  name: aipalclub-moderator
   namespace: aipalclub-bots
   labels:
-    app: wa-autokick-bot
+    app: aipalclub-moderator
 spec:
   replicas: 1
   strategy:
     type: Recreate
   selector:
     matchLabels:
-      app: wa-autokick-bot
+      app: aipalclub-moderator
   template:
     metadata:
       labels:
-        app: wa-autokick-bot
+        app: aipalclub-moderator
     spec:
       nodeSelector:
         kubernetes.io/hostname: kube-worker-1
       containers:
-        - name: wa-autokick-bot
+        - name: aipalclub-moderator
           image: aipalclub-autokick-bot-wa:latest
           imagePullPolicy: IfNotPresent
           ports:
@@ -79,7 +79,7 @@ spec:
               name: http
           envFrom:
             - secretRef:
-                name: wa-autokick-secret
+                name: aipalclub-moderator-secret
           resources:
             requests:
               memory: "128Mi"
@@ -96,20 +96,20 @@ spec:
       volumes:
         - name: session-data
           persistentVolumeClaim:
-            claimName: wa-autokick-session-pvc
+            claimName: aipalclub-moderator-session-pvc
         - name: code-volume
           configMap:
-            name: wa-autokick-code
+            name: aipalclub-moderator-code
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: wa-autokick-bot-service
+  name: aipalclub-moderator-service
   namespace: aipalclub-bots
 spec:
   type: ClusterIP
   selector:
-    app: wa-autokick-bot
+    app: aipalclub-moderator
   ports:
     - name: http
       port: 3000
@@ -118,7 +118,7 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: wa-autokick-bot-ingress
+  name: aipalclub-moderator-ingress
   namespace: aipalclub-bots
   annotations:
     traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
@@ -136,6 +136,6 @@ spec:
             pathType: Prefix
             backend:
               service:
-                name: wa-autokick-bot-service
+                name: aipalclub-moderator-service
                 port:
                   number: 3000
