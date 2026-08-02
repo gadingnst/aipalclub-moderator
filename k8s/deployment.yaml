@@ -72,7 +72,7 @@ spec:
         kubernetes.io/hostname: kube-worker-1
       containers:
         - name: wa-autokick-bot
-          image: aipalclub-moderator:latest
+          image: aipalclub-autokick-bot-wa:latest
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3000
