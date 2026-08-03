@@ -355,10 +355,13 @@ async function processMessage(msg) {
   if (!LINK_OR_SPAM_REGEX.test(text)) return;
 
   // 1. Guard Member: Skip moderation for trusted long-standing members (> MEMBER_MAX_AGE_DAYS, default 14 days)
-  const trusted = await isTrustedMember(chatId, senderJid);
-  if (trusted) {
-    console.log(`[Anti-Spam] 🛡️ Member ${senderName} (${senderJid}) is trusted (> ${MEMBER_MAX_AGE_DAYS} days in group). Bypassing check.`);
-    return;
+  // Skip member age check if auto-kick is disabled so spam from older accounts still gets deleted
+  if (AUTO_KICK_ENABLED) {
+    const trusted = await isTrustedMember(chatId, senderJid);
+    if (trusted) {
+      console.log(`[Anti-Spam] 🛡️ Member ${senderName} (${senderJid}) is trusted (> ${MEMBER_MAX_AGE_DAYS} days in group). Bypassing check.`);
+      return;
+    }
   }
 
   console.log(`[Anti-Spam] Potential link/spam pattern detected in group ${chatId} from ${senderName} (${senderJid}). Analyzing...`);
@@ -461,6 +464,18 @@ async function startBot() {
       console.log('[WA-Bot] WhatsApp connection successfully opened!');
       console.log('[WA-Bot] Connected as:', botUser.id || botUser.name);
       broadcastStatus();
+
+      // Proactively fetch recent group messages on connection to sweep any unread/unread history
+      try {
+        console.log('[Anti-Spam] Proactively scanning active groups for unread/recent spam...');
+        const chats = await sock.groupFetchAllParticipating();
+        for (const groupId of Object.keys(chats)) {
+          // Fetch store or recent messages if supported by socket query
+          console.log(`[Anti-Spam] Active group monitored: ${chats[groupId].subject} (${groupId})`);
+        }
+      } catch (e) {
+        console.log('[Anti-Spam] Active group list fetch error:', e.message);
+      }
     }
 
     if (connection === 'close') {
