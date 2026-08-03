@@ -316,6 +316,108 @@ Respond ONLY with a single word: "SAFE" or "SUSPICIOUS".`;
   }
 }
 
+async function processMessage(msg) {
+  if (!msg || !msg.message) return;
+
+  const chatId = msg.key.remoteJid;
+  const isGroup = chatId.endsWith('@g.us');
+
+  // Only inspect messages in groups and skip messages sent by the bot itself
+  if (!isGroup || msg.key.fromMe) return;
+
+  // Skip messages older than 24 hours to prevent unexpected actions on old history
+  const msgTimeSec = typeof msg.messageTimestamp === 'number'
+    ? msg.messageTimestamp
+    : (msg.messageTimestamp?.low || 0);
+  if (msgTimeSec > 0) {
+    const msgAgeMs = Date.now() - (msgTimeSec * 1000);
+    if (msgAgeMs > 24 * 60 * 60 * 1000) {
+      return;
+    }
+  }
+
+  const senderJid = msg.key.participant || msg.participant || msg.key.remoteJid;
+  const senderName = msg.pushName || senderJid.split('@')[0];
+
+  // Track EVERY message from this sender (not just link ones), so that if
+  // they later get kicked for a suspicious link, all their recent spam
+  // messages can be deleted too - not just the flagged one.
+  trackMessage(chatId, senderJid, msg.key);
+
+  const text =
+    msg.message?.conversation ||
+    msg.message?.extendedTextMessage?.text ||
+    msg.message?.imageMessage?.caption ||
+    msg.message?.videoMessage?.caption ||
+    '';
+
+  // Ignore messages without links or spam keywords completely
+  if (!LINK_OR_SPAM_REGEX.test(text)) return;
+
+  // 1. Guard Member: Skip moderation for trusted long-standing members (> MEMBER_MAX_AGE_DAYS, default 14 days)
+  const trusted = await isTrustedMember(chatId, senderJid);
+  if (trusted) {
+    console.log(`[Anti-Spam] 🛡️ Member ${senderName} (${senderJid}) is trusted (> ${MEMBER_MAX_AGE_DAYS} days in group). Bypassing check.`);
+    return;
+  }
+
+  console.log(`[Anti-Spam] Potential link/spam pattern detected in group ${chatId} from ${senderName} (${senderJid}). Analyzing...`);
+
+  // 2. Fast-path: Check Google Safe Browsing API (Low Trust Domain check if URLs are present)
+  const urlsFound = text.match(/(https?:\/\/|wa\.me\/|chat\.whatsapp\.com\/|t\.me\/|bit\.ly\/|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\/[^\s]*)/gi) || [];
+  const isKnownThreat = await checkGoogleSafeBrowsing(urlsFound);
+  let isSuspicious = isKnownThreat;
+
+  // 3. Fallback/Primary: OpenRouter LLM evaluation for spam, slot, scam, or dangerous link
+  if (!isSuspicious) {
+    isSuspicious = await analyzeMessageWithLLM(text, senderName);
+  } else {
+    console.log(`[Anti-Spam] 🚨 URL flagged directly as threat by Google Safe Browsing API!`);
+  }
+
+  if (!isSuspicious) {
+    console.log(`[Anti-Spam] ✅ Message from ${senderName} approved (Safe). No action taken.`);
+    return;
+  }
+
+  console.log(`[Anti-Spam] 🚨 Message from ${senderName} flagged as MALICIOUS/SCAM/SPAM. Executing action...`);
+
+  // 2. Delete ALL recent messages from this sender in this group (not just the flagged one)
+  let deletedCount = 0;
+  try {
+    deletedCount = await deleteAllMessagesFromSender(chatId, senderJid);
+    console.log(`[Anti-Spam] Deleted ${deletedCount} message(s) from ${senderName} in ${chatId}`);
+  } catch (err) {
+    console.error(`[Anti-Spam] Failed to bulk-delete messages from ${senderName}:`, err.message);
+  }
+
+  // 3. Conditional Kick vs Delete-only warning
+  if (AUTO_KICK_ENABLED) {
+    try {
+      await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove');
+      console.log(`[Anti-Spam] Kicked ${senderName} (${senderJid}) from ${chatId}`);
+
+      // Notification in group (Kicked)
+      await sock.sendMessage(chatId, {
+        text: `⚠️ *Auto-Moderator Alert*\n────────────\nPengguna *@${senderJid.split('@')[0]}* telah dikeluarkan dari grup karena terdeteksi mengirimkan link berbahaya / judi / penipuan / spam.`,
+        mentions: [senderJid]
+      });
+    } catch (err) {
+      console.error(`[Anti-Spam] Failed to kick user ${senderJid} (Make sure bot is ADMIN):`, err.message);
+      await sock.sendMessage(chatId, {
+        text: `⚠️ *Anti-Link Warning*\n────────────\nPesan dari *@${senderJid.split('@')[0]}* terdeteksi berisi link mencurigakan / spam dan telah dihapus. (Gagal kick: Pastikan Bot dijadikan ADMIN).`,
+        mentions: [senderJid]
+      });
+    }
+  } else {
+    console.log(`[Anti-Spam] AUTO_KICK is disabled. Message removed without kicking ${senderName}.`);
+    await sock.sendMessage(chatId, {
+      text: `⚠️ *Anti-Link Moderation*\n────────────\nPesan dari *@${senderJid.split('@')[0]}* telah dihapus otomatis karena terdeteksi berisi link mencurigakan / judi / penipuan / spam.`,
+      mentions: [senderJid]
+    });
+  }
+}
+
 async function startBot() {
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
   const { version } = await fetchLatestBaileysVersion();
@@ -367,100 +469,29 @@ async function startBot() {
     }
   });
 
-  // Message Handler for LLM-Powered Auto-Kick & Anti-Link
+  // Message Handler for Live Messages & Offline Catch-Up Sync
   sock.ev.on('messages.upsert', async (m) => {
     try {
-      const msg = m.messages[0];
-      if (!msg || !msg.message) return;
-
-      const chatId = msg.key.remoteJid;
-      const isGroup = chatId.endsWith('@g.us');
-
-      // Only inspect messages in groups and skip messages sent by the bot itself
-      if (!isGroup || msg.key.fromMe) return;
-
-      const senderJid = msg.key.participant || msg.participant || msg.key.remoteJid;
-      const senderName = msg.pushName || senderJid.split('@')[0];
-
-      // Track EVERY message from this sender (not just link ones), so that if
-      // they later get kicked for a suspicious link, all their recent spam
-      // messages can be deleted too - not just the flagged one.
-      trackMessage(chatId, senderJid, msg.key);
-
-      const text =
-        msg.message?.conversation ||
-        msg.message?.extendedTextMessage?.text ||
-        msg.message?.imageMessage?.caption ||
-        msg.message?.videoMessage?.caption ||
-        '';
-
-      // Ignore messages without links or spam keywords completely
-      if (!LINK_OR_SPAM_REGEX.test(text)) return;
-
-      // 1. Guard Member: Skip moderation for trusted long-standing members (> MEMBER_MAX_AGE_DAYS, default 14 days)
-      const trusted = await isTrustedMember(chatId, senderJid);
-      if (trusted) {
-        console.log(`[Anti-Spam] 🛡️ Member ${senderName} (${senderJid}) is trusted (> ${MEMBER_MAX_AGE_DAYS} days in group). Bypassing check.`);
-        return;
-      }
-
-      console.log(`[Anti-Spam] Potential link/spam pattern detected in group ${chatId} from ${senderName} (${senderJid}). Analyzing...`);
-
-      // 2. Fast-path: Check Google Safe Browsing API (Low Trust Domain check if URLs are present)
-      const urlsFound = text.match(/(https?:\/\/|wa\.me\/|chat\.whatsapp\.com\/|t\.me\/|bit\.ly\/|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\/[^\s]*)/gi) || [];
-      const isKnownThreat = await checkGoogleSafeBrowsing(urlsFound);
-      let isSuspicious = isKnownThreat;
-
-      // 3. Fallback/Primary: OpenRouter LLM evaluation for spam, slot, scam, or dangerous link
-      if (!isSuspicious) {
-        isSuspicious = await analyzeMessageWithLLM(text, senderName);
-      } else {
-        console.log(`[Anti-Spam] 🚨 URL flagged directly as threat by Google Safe Browsing API!`);
-      }
-
-      if (!isSuspicious) {
-        console.log(`[Anti-Link] ✅ Message from ${senderName} approved (Safe / Non-malicious link). No action taken.`);
-        return;
-      }
-
-      console.log(`[Anti-Link] 🚨 Message from ${senderName} flagged as MALICIOUS/SCAM. Executing action...`);
-
-      // 2. Delete ALL recent messages from this sender in this group (not just the flagged one)
-      let deletedCount = 0;
-      try {
-        deletedCount = await deleteAllMessagesFromSender(chatId, senderJid);
-        console.log(`[Anti-Link] Deleted ${deletedCount} message(s) from ${senderName} in ${chatId}`);
-      } catch (err) {
-        console.error(`[Anti-Link] Failed to bulk-delete messages from ${senderName}:`, err.message);
-      }
-
-      // 3. Conditional Kick vs Delete-only warning
-      if (AUTO_KICK_ENABLED) {
-        try {
-          await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove');
-          console.log(`[Anti-Link] Kicked ${senderName} (${senderJid}) from ${chatId}`);
-
-          // Notification in group (Kicked)
-          await sock.sendMessage(chatId, {
-            text: `⚠️ *Auto-Moderator Alert*\n────────────\nPengguna *@${senderJid.split('@')[0]}* telah dikeluarkan dari grup karena terdeteksi mengirimkan link berbahaya / judi / penipuan / spam.`,
-            mentions: [senderJid]
-          });
-        } catch (err) {
-          console.error(`[Anti-Link] Failed to kick user ${senderJid} (Make sure bot is ADMIN):`, err.message);
-          await sock.sendMessage(chatId, {
-            text: `⚠️ *Anti-Link Warning*\n────────────\nPesan dari *@${senderJid.split('@')[0]}* terdeteksi berisi link mencurigakan dan telah dihapus. (Gagal kick: Pastikan Bot dijadikan ADMIN).`,
-            mentions: [senderJid]
-          });
-        }
-      } else {
-        console.log(`[Anti-Link] AUTO_KICK is disabled. Message removed without kicking ${senderName}.`);
-        await sock.sendMessage(chatId, {
-          text: `⚠️ *Anti-Link Moderation*\n────────────\nPesan dari *@${senderJid.split('@')[0]}* telah dihapus otomatis karena terdeteksi berisi link mencurigakan / judi / penipuan / spam.`,
-          mentions: [senderJid]
-        });
+      if (!m.messages || m.messages.length === 0) return;
+      for (const msg of m.messages) {
+        await processMessage(msg);
       }
     } catch (err) {
-      console.error('[Anti-Link] Error processing message:', err);
+      console.error('[Anti-Spam] Error processing messages.upsert:', err);
+    }
+  });
+
+  // History Sync Handler (Processes initial sync history upon connection/deployment)
+  sock.ev.on('messaging-history.set', async ({ messages }) => {
+    try {
+      console.log(`[Anti-Spam] Processing ${messages?.length || 0} initial history/sync messages on startup...`);
+      if (Array.isArray(messages)) {
+        for (const msg of messages) {
+          await processMessage(msg);
+        }
+      }
+    } catch (err) {
+      console.error('[Anti-Spam] Error processing messaging-history.set:', err);
     }
   });
 }
