@@ -14,7 +14,18 @@ const {
 const PORT = process.env.PORT || 3000;
 const SESSION_DIR = process.env.SESSION_DIR || path.join(__dirname, 'session');
 
-// Configurable guard & safety thresholds
+// Store last 30 messages per group in memory for fallback scanning
+const groupMessageStore = new Map();
+
+function trackGroupMessage(msg) {
+  if (!msg || !msg.key || !msg.key.remoteJid || !msg.key.remoteJid.endsWith('@g.us')) return;
+  const chatId = msg.key.remoteJid;
+  const store = groupMessageStore.get(chatId) || [];
+  // Store max 30 recent messages per group
+  store.push(msg);
+  if (store.length > 30) store.shift();
+  groupMessageStore.set(chatId, store);
+}
 const MEMBER_MAX_AGE_DAYS = parseInt(process.env.MEMBER_MAX_AGE_DAYS || '14', 10);
 const MEMBER_MAX_AGE_MS = MEMBER_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 const AUTO_KICK_ENABLED = (process.env.AUTO_KICK || 'false').toLowerCase() === 'true';
@@ -145,6 +156,39 @@ app.get('/api/status', (req, res) => {
     user: botUser,
     qr: qrDataUrl
   });
+});
+
+// Manual API endpoint to fetch & scan recent group messages
+app.post('/api/scan-groups', async (req, res) => {
+  if (!sock || connectionStatus !== 'connected') {
+    return res.status(400).json({ success: false, message: 'WhatsApp socket is not connected.' });
+  }
+
+  try {
+    console.log('[Manual-Scan] Starting manual group scan...');
+    const groups = await sock.groupFetchAllParticipating();
+    let totalScanned = 0;
+    let totalDeleted = 0;
+
+    for (const chatId of Object.keys(groups)) {
+      console.log(`[Manual-Scan] Scanning group: ${groups[chatId].subject} (${chatId})`);
+      const storeMessages = groupMessageStore.get(chatId) || [];
+      for (const msg of storeMessages) {
+        totalScanned++;
+        const deleted = await processMessage(msg);
+        if (deleted) totalDeleted++;
+      }
+    }
+
+    res.json({
+      success: true,
+      scannedCount: totalScanned,
+      deletedCount: totalDeleted
+    });
+  } catch (err) {
+    console.error('[Manual-Scan] Error scanning groups:', err);
+    res.status(500).json({ success: false, message: err.message });
+  }
 });
 
 // Broadcast status to WebSocket clients
@@ -380,7 +424,7 @@ async function processMessage(msg) {
 
   if (!isSuspicious) {
     console.log(`[Anti-Spam] ✅ Message from ${senderName} approved (Safe). No action taken.`);
-    return;
+    return false;
   }
 
   console.log(`[Anti-Spam] 🚨 Message from ${senderName} flagged as MALICIOUS/SCAM/SPAM. Executing action...`);
@@ -428,6 +472,8 @@ async function processMessage(msg) {
       mentions: [senderJid]
     });
   }
+
+  return true;
 }
 
 async function startBot() {
@@ -498,6 +544,7 @@ async function startBot() {
     try {
       if (!m.messages || m.messages.length === 0) return;
       for (const msg of m.messages) {
+        trackGroupMessage(msg);
         await processMessage(msg);
       }
     } catch (err) {
@@ -511,6 +558,7 @@ async function startBot() {
       console.log(`[Anti-Spam] Processing ${messages?.length || 0} initial history/sync messages on startup...`);
       if (Array.isArray(messages)) {
         for (const msg of messages) {
+          trackGroupMessage(msg);
           await processMessage(msg);
         }
       }

@@ -144,6 +144,13 @@
         <div><span class="info-label">Status:</span> <span style="color: var(--success);">Monitoring Groups</span></div>
         <div><span class="info-label">Policy:</span> Auto-Delete Link & Kick Sender</div>
       </div>
+
+      <div style="margin-top: 20px;">
+        <button id="scanGroupBtn" style="background-color: var(--primary); color: white; border: none; padding: 12px 20px; border-radius: 8px; font-weight: 600; cursor: pointer; width: 100%; font-size: 0.9rem; transition: background 0.2s;">
+          🔍 Manual Scan & Hapus Spam Terakhir
+        </button>
+        <p id="scanResult" style="font-size: 0.8rem; margin-top: 8px; color: var(--text-muted);"></p>
+      </div>
     </div>
   </div>
 
@@ -154,6 +161,32 @@
     const qrContainer = document.getElementById('qrContainer');
     const connectedSection = document.getElementById('connectedSection');
     const botId = document.getElementById('botId');
+    const scanGroupBtn = document.getElementById('scanGroupBtn');
+    const scanResult = document.getElementById('scanResult');
+
+    scanGroupBtn.addEventListener('click', async () => {
+      scanGroupBtn.disabled = true;
+      scanGroupBtn.textContent = '⏳ Sedang Memeriksa & Menghapus...';
+      scanResult.textContent = 'Memindai 25 pesan terakhir di seluruh grup...';
+
+      try {
+        const res = await fetch('/api/scan-groups', { method: 'POST' });
+        const data = await res.json();
+        if (data.success) {
+          scanResult.style.color = 'var(--success)';
+          scanResult.textContent = `✅ Berhasil! ${data.scannedCount} pesan diperiksa, ${data.deletedCount} pesan spam/scam telah dihapus.`;
+        } else {
+          scanResult.style.color = 'var(--danger)';
+          scanResult.textContent = `❌ Error: ${data.message || 'Gagal scan'}`;
+        }
+      } catch (err) {
+        scanResult.style.color = 'var(--danger)';
+        scanResult.textContent = `❌ Error: ${err.message}`;
+      } finally {
+        scanGroupBtn.disabled = false;
+        scanGroupBtn.textContent = '🔍 Manual Scan & Hapus Spam Terakhir';
+      }
+    });
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}`;
