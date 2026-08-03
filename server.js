@@ -385,8 +385,17 @@ async function processMessage(msg) {
   // 2. Delete ALL recent messages from this sender in this group (not just the flagged one)
   let deletedCount = 0;
   try {
-    deletedCount = await deleteAllMessagesFromSender(chatId, senderJid);
-    console.log(`[Anti-Spam] Deleted ${deletedCount} message(s) from ${senderName} in ${chatId}`);
+    // Attempt to delete the single flagged message directly first if it wasn't tracked in memory yet
+    await sock.sendMessage(chatId, { delete: msg.key });
+    deletedCount++;
+  } catch (err) {
+    console.log(`[Anti-Spam] Direct delete failed or already deleted:`, err.message);
+  }
+
+  try {
+    const bulkDeleted = await deleteAllMessagesFromSender(chatId, senderJid);
+    deletedCount += bulkDeleted;
+    console.log(`[Anti-Spam] Deleted ${deletedCount} message(s) total from ${senderName} in ${chatId}`);
   } catch (err) {
     console.error(`[Anti-Spam] Failed to bulk-delete messages from ${senderName}:`, err.message);
   }
