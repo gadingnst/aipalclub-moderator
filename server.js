@@ -1,5 +1,21 @@
+'use strict';
+
+/**
+ * AipalClub Auto-Moderator (hardened)
+ *
+ * ALUR MODERASI (sesuai ekspektasi):
+ *   1. Setiap pesan masuk  -> ekstrak URL (termasuk domain telanjang: "ferodctyl.com/kmp", "wa.me/xxx")
+ *   2. Tidak ada URL       -> skip (kecuali KEYWORD_SCAN=true, lalu keyword spam ikut dicek LLM)
+ *   3. Semua URL whitelist -> skip
+ *   4. Google Safe Browsing -> THREAT  -> aksi langsung (delete + kick), tanpa LLM
+ *   5. SB bersih ATAU SB gagal/no-key -> fallback LLM check
+ *   6. Member "trusted" (tenure lama) -> TIDAK di-skip, tetap lewat LLM, tapi
+ *      default-nya hanya delete + warning (kick butuh konfirmasi SB) -> lihat KICK_TRUSTED_MEMBER
+ */
+
 const express = require('express');
 const http = require('http');
+const crypto = require('crypto');
 const WebSocket = require('ws');
 const path = require('path');
 const QRCode = require('qrcode');
@@ -11,567 +27,865 @@ const {
   fetchLatestBaileysVersion
 } = require('@whiskeysockets/baileys');
 
-const PORT = process.env.PORT || 3000;
+// ---------------------------------------------------------------------------
+// CONFIG
+// ---------------------------------------------------------------------------
+const PORT = parseInt(process.env.PORT || '3000', 10);
+const HOST = process.env.HOST || '0.0.0.0';
 const SESSION_DIR = process.env.SESSION_DIR || path.join(__dirname, 'session');
 
-// Store last 30 messages per group in memory for fallback scanning
-const groupMessageStore = new Map();
+const AUTO_KICK_ENABLED = (process.env.AUTO_KICK || 'false').toLowerCase() === 'true';
+const KEYWORD_SCAN = (process.env.KEYWORD_SCAN || 'true').toLowerCase() === 'true';
+const SKIP_GROUP_ADMINS = (process.env.SKIP_GROUP_ADMINS || 'true').toLowerCase() === 'true';
+const KICK_TRUSTED_MEMBER = (process.env.KICK_TRUSTED_MEMBER || 'false').toLowerCase() === 'true';
 
-function trackGroupMessage(msg) {
-  if (!msg || !msg.key || !msg.key.remoteJid || !msg.key.remoteJid.endsWith('@g.us')) return;
-  const chatId = msg.key.remoteJid;
-  const store = groupMessageStore.get(chatId) || [];
-  // Store max 30 recent messages per group
-  store.push(msg);
-  if (store.length > 30) store.shift();
-  groupMessageStore.set(chatId, store);
-}
 const MEMBER_MAX_AGE_DAYS = parseInt(process.env.MEMBER_MAX_AGE_DAYS || '14', 10);
 const MEMBER_MAX_AGE_MS = MEMBER_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
-const AUTO_KICK_ENABLED = (process.env.AUTO_KICK || 'false').toLowerCase() === 'true';
+
 const SAFE_BROWSING_API_KEY = process.env.SAFE_BROWSING_API_KEY || '';
-
-// OpenRouter API Configuration
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || '';
-const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'google/gemma-4-26b-a4b-it:free';
+const OPENROUTER_MODEL = process.env.OPENROUTER_MODEL || 'google/gemini-2.0-flash-exp:free';
 
-// Admin notification config (WhatsApp JID format: <countrycode><number>@s.whatsapp.net)
-const ADMIN_NUMBER = process.env.ADMIN_NUMBER || '089777777777';
-const ADMIN_JID = normalizeToJid(ADMIN_NUMBER);
+const ADMIN_NUMBER = process.env.ADMIN_NUMBER || '';
+const DASHBOARD_TOKEN = process.env.DASHBOARD_TOKEN || '';
 
-// Throttle admin alerts so a burst of failures doesn't spam the admin's DM
-const ADMIN_ALERT_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
+const HTTP_TIMEOUT_MS = parseInt(process.env.HTTP_TIMEOUT_MS || '10000', 10);
+const MAX_MSG_AGE_MS = parseInt(process.env.MAX_MSG_AGE_HOURS || '24', 10) * 60 * 60 * 1000;
+
+const HISTORY_MAX_PER_SENDER = 50;
+const HISTORY_MAX_AGE_MS = parseInt(process.env.HISTORY_MAX_AGE_MIN || '30', 10) * 60 * 1000;
+const DELETE_DELAY_MS = 200;
+
+// Domain yang dipercaya (tidak perlu dicek sama sekali)
+const DEFAULT_WHITELIST = [
+  'github.com', 'gist.github.com', 'raw.githubusercontent.com', 'gitlab.com',
+  'stackoverflow.com', 'stackexchange.com', 'npmjs.com', 'pypi.org',
+  'developer.mozilla.org', 'huggingface.co', 'arxiv.org', 'openai.com',
+  'anthropic.com', 'claude.ai', 'google.com', 'docs.google.com', 'colab.research.google.com',
+  'youtube.com', 'youtu.be', 'wikipedia.org', 'medium.com', 'dev.to',
+  'vercel.app', 'netlify.app', 'kaggle.com', 'ollama.com', 'openrouter.ai'
+];
+const WHITELIST = new Set(
+  (process.env.DOMAIN_WHITELIST || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+    .concat(DEFAULT_WHITELIST)
+);
+
+// Host yang otomatis dianggap high-risk -> wajib lewat LLM, whitelist diabaikan
+const HIGH_RISK_HOSTS = new Set([
+  'bit.ly', 'tinyurl.com', 's.id', 'cutt.ly', 'shorturl.at', 'is.gd', 'rb.gy',
+  'rebrand.ly', 't.co', 'ow.ly', 'linktr.ee', 'lynk.id', 'bit.do', 'gg.gg',
+  't.me', 'telegram.me', 'wa.me', 'api.whatsapp.com', 'chat.whatsapp.com'
+]);
+
+// TLD valid (biar "index.html", "node.js", "main.py" TIDAK dianggap domain)
+const TLDS = new Set(('com net org info biz edu gov mil int id co io ai me tv cc ws xyz online site ' +
+  'shop store space website fun live link click top icu vip pro app dev page blog news media ' +
+  'agency group network digital world life one zone rest best cyou sbs cfd bond quest monster ' +
+  'autos uno mom lol beauty hair skin makeup buzz win bid loan review date stream tk ml ga cf gq ' +
+  'pw su ru cn uk us in ph sg my th vn jp kr au nz de fr nl es it pt pl se no fi dk cz gr tr ' +
+  'br mx ar cl ae sa eg ng za ke asia mobi name tel travel jobs cat pub cash fund money ' +
+  'gg to la st sh is am fm so be cx nu ly gl gd zip mov md ai').split(/\s+/));
+
+// TLD yang sering bentrok sama nama file -> hanya dianggap domain kalau ada skema/path
+const AMBIGUOUS_EXT = new Set(['md', 'sh', 'zip', 'mov', 'io', 'app', 'dev', 'ai', 'so', 'is', 'st', 'to', 'me', 'in', 'it', 'be', 'no', 'my', 'pl', 'cc', 'la']);
+
+const SPAM_KEYWORD_REGEX = /(slot\s*gacor|slot88|judi|bandar|deposit\s*(pulsa|dana)|maxwin|pinjol|pinjaman\s*online|jasa\s*(followers|like|subs)|jual\s*akun|lowongan\s+kerja|loker|open\s*po|promo\s*besar|bonus\s*new\s*member|投资|garansi\s*kekalahan|rtp\s*tinggi|situs\s*terpercaya|cuan\s*cepat|bisnis\s*online\s*modal)/i;
+
+// ---------------------------------------------------------------------------
+// STATE
+// ---------------------------------------------------------------------------
+let sock = null;
+let botJid = null;
+let botUser = null;
+let qrDataUrl = null;
+let connectionStatus = 'connecting';
+let starting = false;
+let reconnectAttempt = 0;
+
+const groupMessageStore = new Map();      // chatId -> [msg]
+const messageHistory = new Map();         // "chatId:sender" -> [{key, ts}]
+const processedIds = new Map();           // msgId -> ts (anti double-process)
+const metadataCache = new Map();          // chatId -> {data, ts}
+const campaignHits = new Map();           // urlFingerprint -> ts (spam beruntun lintas orang)
+const inFlightPunish = new Set();         // "chatId:sender" lock
+
 let lastAdminAlertAt = 0;
+const ADMIN_ALERT_COOLDOWN_MS = 5 * 60 * 1000;
+const ADMIN_JID = ADMIN_NUMBER ? normalizeToJid(ADMIN_NUMBER) : null;
 
+const stats = { scanned: 0, flagged: 0, deleted: 0, kicked: 0, llmCalls: 0, sbCalls: 0 };
+
+// ---------------------------------------------------------------------------
+// UTIL
+// ---------------------------------------------------------------------------
 function normalizeToJid(number) {
   let digits = String(number).replace(/[^0-9]/g, '');
-  if (digits.startsWith('0')) {
-    digits = '62' + digits.slice(1); // local Indonesian format -> international
-  }
+  if (!digits) return null;
+  if (digits.startsWith('0')) digits = '62' + digits.slice(1);
   return `${digits}@s.whatsapp.net`;
 }
 
-async function notifyAdmin(message) {
-  const now = Date.now();
-  if (now - lastAdminAlertAt < ADMIN_ALERT_COOLDOWN_MS) {
-    console.log('[Admin-Alert] Skipped (cooldown active).');
-    return;
-  }
-  lastAdminAlertAt = now;
+function jidUser(jid) {
+  return String(jid || '').split('@')[0].split(':')[0];
+}
 
-  if (!sock) {
-    console.error('[Admin-Alert] Cannot send, WhatsApp socket not ready yet.');
-    return;
-  }
+function sameUser(a, b) {
+  const ua = jidUser(a), ub = jidUser(b);
+  return !!ua && ua === ub;
+}
 
+function toNumber(ts) {
+  if (ts == null) return 0;
+  if (typeof ts === 'number') return ts;
+  if (typeof ts === 'string') return parseInt(ts, 10) || 0;
+  if (typeof ts.toNumber === 'function') return ts.toNumber();
+  if (typeof ts.low === 'number') return ts.low;
+  return 0;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = HTTP_TIMEOUT_MS) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    await sock.sendMessage(ADMIN_JID, { text: message });
-    console.log(`[Admin-Alert] Notification sent to ${ADMIN_JID}`);
-  } catch (err) {
-    console.error('[Admin-Alert] Failed to send notification to admin:', err.message);
+    return await fetch(url, { ...options, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-const app = express();
-const server = http.createServer(app);
-const wss = new WebSocket.Server({ server });
+async function notifyAdmin(message, { bypassCooldown = false } = {}) {
+  if (!ADMIN_JID) return;              // FIX: dulu ada nomor placeholder yang bisa di-DM sembarangan
+  if (!sock || connectionStatus !== 'connected') return;
+  const now = Date.now();
+  if (!bypassCooldown && now - lastAdminAlertAt < ADMIN_ALERT_COOLDOWN_MS) return;
+  lastAdminAlertAt = now;
+  try {
+    await sock.sendMessage(ADMIN_JID, { text: message });
+  } catch (err) {
+    console.error('[Admin-Alert] gagal kirim:', err.message);
+  }
+}
 
-let qrDataUrl = null;
-let connectionStatus = 'connecting'; // 'connecting', 'qr', 'connected', 'disconnected'
-let botUser = null;
-let sock = null;
+// ---------------------------------------------------------------------------
+// EKSTRAKSI TEKS (unwrap ephemeral / view-once / caption / button / preview)
+// ---------------------------------------------------------------------------
+function unwrapMessage(message) {
+  let m = message;
+  for (let i = 0; i < 6 && m; i++) {
+    const next =
+      m.ephemeralMessage?.message ||
+      m.viewOnceMessage?.message ||
+      m.viewOnceMessageV2?.message ||
+      m.viewOnceMessageV2Extension?.message ||
+      m.documentWithCaptionMessage?.message ||
+      m.editedMessage?.message ||
+      m.protocolMessage?.editedMessage;
+    if (!next) break;
+    m = next;
+  }
+  return m;
+}
 
-// Tracks recent message keys per (group, sender) so that when a sender gets
-// kicked, ALL of their recent messages can be deleted, not just the one
-// that triggered the flag.
-// Structure: Map<"chatId:senderJid", Array<{ key, timestamp }>>
-const messageHistory = new Map();
-const HISTORY_MAX_PER_SENDER = 50; // cap to avoid unbounded memory growth (50 is enough for burst spam)
-const HISTORY_MAX_AGE_MS = 5 * 60 * 1000; // drop entries older than 5 minutes (spam bursts are quick)
+function extractText(message) {
+  const m = unwrapMessage(message);
+  if (!m) return '';
+  const parts = [
+    m.conversation,
+    m.extendedTextMessage?.text,
+    m.extendedTextMessage?.matchedText,
+    m.extendedTextMessage?.canonicalUrl,
+    m.extendedTextMessage?.title,
+    m.extendedTextMessage?.description,
+    m.imageMessage?.caption,
+    m.videoMessage?.caption,
+    m.documentMessage?.caption,
+    m.documentMessage?.fileName,
+    m.audioMessage?.caption,
+    m.buttonsMessage?.contentText,
+    m.buttonsMessage?.footerText,
+    m.listMessage?.description,
+    m.listMessage?.title,
+    m.interactiveMessage?.body?.text,
+    m.interactiveMessage?.footer?.text,
+    m.templateMessage?.hydratedTemplate?.hydratedContentText,
+    m.templateMessage?.hydratedTemplate?.hydratedFooterText,
+    m.pollCreationMessage?.name,
+    m.pollCreationMessageV3?.name,
+    m.contactMessage?.vcard,
+    m.contactsArrayMessage?.contacts?.map(c => c.vcard).join('\n'),
+    m.groupInviteMessage?.groupJid,
+    m.groupInviteMessage?.caption
+  ];
 
-// Periodic garbage collection every 5 minutes to prevent leak from one-off senders
-setInterval(() => {
-  const cutoff = Date.now() - HISTORY_MAX_AGE_MS;
-  for (const [hKey, list] of messageHistory.entries()) {
-    const valid = list.filter(entry => entry.timestamp >= cutoff);
-    if (valid.length === 0) {
-      messageHistory.delete(hKey);
-    } else if (valid.length !== list.length) {
-      messageHistory.set(hKey, valid);
+  // URL di dalam tombol template
+  const buttons = m.templateMessage?.hydratedTemplate?.hydratedButtons || m.buttonsMessage?.buttons || [];
+  for (const b of buttons) {
+    if (b?.urlButton?.url) parts.push(b.urlButton.url);
+    if (b?.urlButton?.displayText) parts.push(b.urlButton.displayText);
+  }
+
+  // Link preview / iklan eksternal
+  const ctx = m.extendedTextMessage?.contextInfo || m.imageMessage?.contextInfo || m.videoMessage?.contextInfo;
+  if (ctx?.externalAdReply) {
+    parts.push(ctx.externalAdReply.sourceUrl, ctx.externalAdReply.title, ctx.externalAdReply.body);
+  }
+
+  return parts.filter(Boolean).join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// NORMALISASI ANTI-OBFUSKASI + EKSTRAKSI URL
+// ---------------------------------------------------------------------------
+const ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF\u00AD]/g;
+
+function normalizeForDetection(text) {
+  let t = String(text || '').normalize('NFKC').replace(ZERO_WIDTH_RE, '');
+  t = t.replace(/h(?:xx|tt)p(s?)\s*:\s*\/\//gi, 'http$1://');
+  t = t.replace(/([a-z0-9])\s*[\(\[\{]?\s*(?:dot|titik|d0t|\u2022)\s*[\)\]\}]?\s*([a-z0-9])/gi, '$1.$2');
+  t = t.replace(/([a-z0-9])\s*[\(\[\{]\s*(?:at|et)\s*[\)\]\}]\s*([a-z0-9])/gi, '$1@$2');
+  t = t.replace(/[\u2044\u2215]/g, '/');
+  return t;
+}
+
+const HOST_TOKEN_RE = /(https?:\/\/)?(?:[a-z0-9._%+-]+@)?((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9-]{2,24})(?::(\d{2,5}))?((?:\/[^\s<>"'`]*)?)/gi;
+
+function extractUrls(rawText) {
+  const text = normalizeForDetection(rawText)
+    // buang alamat email supaya domain-nya tidak dihitung sebagai link
+    .replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, ' ');
+
+  const found = new Map();
+  HOST_TOKEN_RE.lastIndex = 0;
+  let m;
+  while ((m = HOST_TOKEN_RE.exec(text)) !== null) {
+    const scheme = m[1];
+    const host = m[2].toLowerCase().replace(/\.+$/, '');
+    const port = m[3];
+    let pathPart = (m[4] || '').replace(/[),.;:!?'"\]]+$/, '');
+
+    const labels = host.split('.');
+    if (labels.length < 2) continue;
+    const tld = labels[labels.length - 1];
+
+    const highRisk = HIGH_RISK_HOSTS.has(host);
+    if (!highRisk) {
+      if (!TLDS.has(tld)) continue;                                 // node.js, main.py, index.html -> bukan domain
+      if (!scheme && !pathPart && AMBIGUOUS_EXT.has(tld)) continue;  // README.md, build.zip -> bukan domain
+      if (!scheme && !pathPart && host.length < 5) continue;         // "a.io" tanpa path -> abaikan
+    }
+
+    const canonical = `${(scheme || 'https://').toLowerCase()}${host}${port ? ':' + port : ''}${pathPart || '/'}`;
+    if (!found.has(canonical)) {
+      found.set(canonical, { url: canonical, host, hasScheme: !!scheme, hasPath: !!pathPart });
     }
   }
-}, 5 * 60 * 1000);
+  return [...found.values()];
+}
 
+function registrableDomain(host) {
+  const parts = host.split('.');
+  if (parts.length <= 2) return host;
+  const twoLevel = parts.slice(-2).join('.');
+  // handle co.id, or.id, ac.id, co.uk, dst
+  if (/^(co|or|ac|go|web|sch|net|com|gov|mil|edu)\.[a-z]{2}$/.test(twoLevel) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return twoLevel;
+}
+
+function isWhitelisted(host) {
+  if (HIGH_RISK_HOSTS.has(host)) return false;
+  if (WHITELIST.has(host)) return true;
+  const reg = registrableDomain(host);
+  return WHITELIST.has(reg);
+}
+
+function fingerprintUrls(urls) {
+  const doms = [...new Set(urls.map(u => registrableDomain(u.host)))].sort();
+  if (!doms.length) return null;
+  return crypto.createHash('sha1').update(doms.join('|')).digest('hex').slice(0, 16);
+}
+
+// ---------------------------------------------------------------------------
+// GOOGLE SAFE BROWSING (tri-state: threat / clean / unavailable)
+// ---------------------------------------------------------------------------
+async function checkGoogleSafeBrowsing(urls) {
+  if (!SAFE_BROWSING_API_KEY) return { ok: false, threat: false, reason: 'no-api-key' };
+  if (!urls.length) return { ok: true, threat: false, reason: 'no-url' };
+
+  // FIX: kirim URL yang sudah punya skema + tambah entry host-only, dedupe, max 500
+  const entries = [];
+  const seen = new Set();
+  for (const u of urls) {
+    for (const candidate of [u.url, `https://${u.host}/`, `http://${u.host}/`]) {
+      if (!seen.has(candidate)) { seen.add(candidate); entries.push({ url: candidate }); }
+    }
+  }
+
+  stats.sbCalls++;
+  try {
+    const res = await fetchWithTimeout(
+      `https://safebrowsing.googleapis.com/v4/threatMatches:find?key=${encodeURIComponent(SAFE_BROWSING_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client: { clientId: 'aipalclub-moderator', clientVersion: '2.0.0' },
+          threatInfo: {
+            threatTypes: ['MALWARE', 'SOCIAL_ENGINEERING', 'UNWANTED_SOFTWARE', 'POTENTIALLY_HARMFUL_APPLICATION'],
+            platformTypes: ['ANY_PLATFORM'],
+            threatEntryTypes: ['URL'],
+            threatEntries: entries.slice(0, 500)
+          }
+        })
+      }
+    );
+
+    if (!res.ok) {
+      console.error(`[SafeBrowsing] HTTP ${res.status}`);
+      return { ok: false, threat: false, reason: `http-${res.status}` };
+    }
+
+    const data = await res.json();
+    const matches = data.matches || [];
+    if (matches.length) {
+      const types = [...new Set(matches.map(x => x.threatType))].join(', ');
+      return { ok: true, threat: true, reason: types, matches };
+    }
+    return { ok: true, threat: false, reason: 'clean' };
+  } catch (err) {
+    console.error('[SafeBrowsing] error:', err.message);
+    return { ok: false, threat: false, reason: err.name === 'AbortError' ? 'timeout' : err.message };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// LLM CHECK (OpenRouter) — fail-open, parsing verdict ketat
+// ---------------------------------------------------------------------------
+const SYSTEM_PROMPT = `You are a strict security moderator for an Indonesian WhatsApp community about AI, programming, and technology.
+
+Flag as SUSPICIOUS if the message is any of:
+1. Online gambling / slot / casino (slot gacor, deposit pulsa, bandar, maxwin, RTP).
+2. Unsolicited commercial spam, MLM, dropship/jual akun, jasa followers, pinjol, "bisnis cepat kaya", affiliate spam.
+3. Phishing, credential/OTP theft, malware, fake job vacancy (lowongan kerja from a random sender with a registration link on a lookalike/unknown domain), money/crypto investment scam, fake giveaway.
+4. Invite/promotion links to external groups or channels (t.me, wa.me, chat.whatsapp.com) that are NOT related to tech/AI/development.
+5. Any URL whose domain looks disposable, randomized, or impersonating a brand (e.g. "regs-v55.brandname-xyz.com").
+
+Respond SAFE if the message is normal conversation, a technical question, programming help, AI news, an open-source repo, documentation, or a link to a well-known reputable site.
+
+Output EXACTLY one word: SAFE or SUSPICIOUS. No explanation.`;
+
+async function analyzeMessageWithLLM(text, senderName, urls) {
+  if (!OPENROUTER_API_KEY) {
+    await notifyAdmin('⚠️ *Bot Alert*\nOPENROUTER_API_KEY belum di-set. Fallback LLM tidak aktif — pesan dianggap SAFE.');
+    return { ok: false, suspicious: false, reason: 'no-api-key' };
+  }
+
+  const userContent = [
+    `Sender: ${senderName}`,
+    `Domains found: ${urls.map(u => u.host).join(', ') || '(none)'}`,
+    'Message:', '"""', String(text).slice(0, 4000), '"""'
+  ].join('\n');
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      stats.llmCalls++;
+      const response = await fetchWithTimeout('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${OPENROUTER_API_KEY}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': 'https://github.com/gadingnst/aipalclub-moderator',
+          'X-Title': 'AipalClub Moderator'
+        },
+        body: JSON.stringify({
+          model: OPENROUTER_MODEL,
+          messages: [
+            { role: 'system', content: SYSTEM_PROMPT },
+            { role: 'user', content: userContent }
+          ],
+          temperature: 0,
+          max_tokens: 8
+        })
+      }, 20000);
+
+      if (!response.ok) {
+        const errText = (await response.text()).slice(0, 200);
+        // 429 / 5xx -> retry sekali
+        if ((response.status === 429 || response.status >= 500) && attempt === 0) {
+          await new Promise(r => setTimeout(r, 1500));
+          continue;
+        }
+        await notifyAdmin(`⚠️ *Bot Alert*\nOpenRouter error ${response.status} saat analisis pesan dari *${senderName}*.\nFail-open: dianggap SAFE.\n\n${errText}`);
+        return { ok: false, suspicious: false, reason: `http-${response.status}` };
+      }
+
+      const data = await response.json();
+      const raw = (data.choices?.[0]?.message?.content || '').toUpperCase().replace(/[^A-Z ]/g, ' ');
+
+      // FIX: dulu `includes('SUSPICIOUS')` -> "NOT SUSPICIOUS" ikut kena kick
+      if (/\bNOT\s+SUSPICIOUS\b/.test(raw) || /\bSAFE\b/.test(raw)) {
+        return { ok: true, suspicious: false, reason: 'llm-safe' };
+      }
+      if (/\bSUSPICIOUS\b/.test(raw)) {
+        return { ok: true, suspicious: true, reason: 'llm-suspicious' };
+      }
+      return { ok: false, suspicious: false, reason: `unparsed:${raw.trim().slice(0, 30)}` };
+    } catch (err) {
+      if (attempt === 0) { await new Promise(r => setTimeout(r, 1500)); continue; }
+      await notifyAdmin(`⚠️ *Bot Alert*\nGagal konek OpenRouter (${err.message}). Fail-open: SAFE.`);
+      return { ok: false, suspicious: false, reason: err.message };
+    }
+  }
+  return { ok: false, suspicious: false, reason: 'exhausted' };
+}
+
+// ---------------------------------------------------------------------------
+// GROUP METADATA (cached) + admin & tenure check
+// ---------------------------------------------------------------------------
+async function getGroupMetadata(chatId) {
+  const cached = metadataCache.get(chatId);
+  if (cached && Date.now() - cached.ts < 60_000) return cached.data;
+  try {
+    const data = await sock.groupMetadata(chatId);
+    metadataCache.set(chatId, { data, ts: Date.now() });
+    return data;
+  } catch (err) {
+    console.error(`[Meta] gagal ambil metadata ${chatId}:`, err.message);
+    return cached?.data || null;
+  }
+}
+
+function findParticipant(meta, jid, altJid) {
+  if (!meta?.participants) return null;
+  return meta.participants.find(p => sameUser(p.id, jid) || (altJid && sameUser(p.id, altJid))) || null;
+}
+
+async function getSenderContext(chatId, senderJid, altJid) {
+  const meta = await getGroupMetadata(chatId);
+  const p = findParticipant(meta, senderJid, altJid);
+  const botP = findParticipant(meta, botJid);
+  const isAdmin = !!p && (p.admin === 'admin' || p.admin === 'superadmin');
+  const botIsAdmin = !!botP && (botP.admin === 'admin' || botP.admin === 'superadmin');
+
+  let trusted = false;
+  if (MEMBER_MAX_AGE_DAYS > 0 && p) {
+    // NOTE: joinedAdd sering tidak tersedia di Baileys. Kalau kosong -> dianggap TIDAK trusted.
+    const joined = toNumber(p.joinedAdd);
+    if (joined > 0 && Date.now() - joined * 1000 >= MEMBER_MAX_AGE_MS) trusted = true;
+  }
+  return { isAdmin, botIsAdmin, trusted, inGroup: !!p, subject: meta?.subject || chatId };
+}
+
+// ---------------------------------------------------------------------------
+// MESSAGE HISTORY (untuk bulk delete)
+// ---------------------------------------------------------------------------
 function historyKey(chatId, senderJid) {
-  return `${chatId}:${senderJid}`;
+  return `${chatId}:${jidUser(senderJid)}`;
 }
 
 function trackMessage(chatId, senderJid, key) {
   const hKey = historyKey(chatId, senderJid);
-  const list = messageHistory.get(hKey) || [];
-
-  // Instant inline cleanup of old messages for this active sender
   const cutoff = Date.now() - HISTORY_MAX_AGE_MS;
-  const valid = list.filter(entry => entry.timestamp >= cutoff);
-
-  valid.push({ key, timestamp: Date.now() });
-
-  if (valid.length > HISTORY_MAX_PER_SENDER) {
-    valid.shift(); // fast FIFO removal
-  }
-
-  messageHistory.set(hKey, valid);
+  const list = (messageHistory.get(hKey) || []).filter(e => e.ts >= cutoff);
+  if (!list.some(e => e.key?.id === key.id)) list.push({ key, ts: Date.now() });
+  while (list.length > HISTORY_MAX_PER_SENDER) list.shift();
+  messageHistory.set(hKey, list);
 }
 
-async function deleteAllMessagesFromSender(chatId, senderJid) {
-  const hKey = historyKey(chatId, senderJid);
-  const list = messageHistory.get(hKey) || [];
+function trackGroupMessage(msg) {
+  const chatId = msg?.key?.remoteJid;
+  if (!chatId || !chatId.endsWith('@g.us')) return;
+  const store = groupMessageStore.get(chatId) || [];
+  if (store.some(m => m.key?.id === msg.key.id)) return;
+  store.push(msg);
+  if (store.length > 30) store.shift();
+  groupMessageStore.set(chatId, store);
+}
 
-  if (list.length === 0) return 0;
-
-  let deletedCount = 0;
-  for (const entry of list) {
+async function deleteMessages(chatId, keys) {
+  let deleted = 0;
+  const seen = new Set();
+  for (const key of keys) {
+    if (!key?.id || seen.has(key.id)) continue;  // FIX: dulu pesan flagged bisa didelete 2x
+    seen.add(key.id);
     try {
-      await sock.sendMessage(chatId, { delete: entry.key });
-      deletedCount++;
-      // Batch delete delay (150ms) to respect Baileys rate limits
-      if (list.length > 1) {
-        await new Promise(res => setTimeout(res, 150));
-      }
+      await sock.sendMessage(chatId, { delete: key });
+      deleted++;
     } catch (err) {
-      console.error(`[Anti-Link] Failed to delete a message from ${senderJid}:`, err.message);
+      console.error('[Delete] gagal:', err.message);
     }
+    await new Promise(r => setTimeout(r, DELETE_DELAY_MS));
   }
-
-  messageHistory.delete(hKey);
-  return deletedCount;
+  stats.deleted += deleted;
+  return deleted;
 }
 
-// Express setup
+// ---------------------------------------------------------------------------
+// AKSI: delete semua pesan terakhir sender (+kick)
+// ---------------------------------------------------------------------------
+async function punish({ chatId, senderJid, senderName, flaggedKey, reason, allowKick }) {
+  const lock = historyKey(chatId, senderJid);
+  if (inFlightPunish.has(lock)) return false;   // FIX: cegah kick/delete ganda saat spam burst
+  inFlightPunish.add(lock);
+
+  try {
+    stats.flagged++;
+    const hKey = historyKey(chatId, senderJid);
+    const tracked = (messageHistory.get(hKey) || []).map(e => e.key);
+    const keys = [flaggedKey, ...tracked];
+    const deleted = await deleteMessages(chatId, keys);
+    messageHistory.delete(hKey);
+
+    console.log(`[Mod] ${senderName} | ${reason} | ${deleted} pesan dihapus | kick=${allowKick}`);
+
+    const tag = `@${jidUser(senderJid)}`;
+    let kicked = false;
+
+    if (allowKick) {
+      try {
+        await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove');
+        kicked = true;
+        stats.kicked++;
+      } catch (err) {
+        console.error('[Mod] gagal kick (bot harus ADMIN):', err.message);
+      }
+    }
+
+    const body = kicked
+      ? `⚠️ *Auto-Moderator*\n────────────\n${tag} dikeluarkan dari grup: terdeteksi ${reason}.\n${deleted} pesan dihapus.`
+      : `⚠️ *Auto-Moderator*\n────────────\nPesan dari ${tag} dihapus (${deleted}) karena terdeteksi ${reason}.${allowKick ? '\n_Gagal kick — pastikan bot jadi ADMIN._' : ''}`;
+
+    try {
+      await sock.sendMessage(chatId, { text: body, mentions: [senderJid] });
+    } catch (err) {
+      console.error('[Mod] gagal kirim notifikasi grup:', err.message);
+    }
+
+    await notifyAdmin(`🚨 *Moderasi*\n────────────\nGrup: ${chatId}\nUser: ${tag} (${senderName})\nAlasan: ${reason}\nDihapus: ${deleted} | Kick: ${kicked ? 'ya' : 'tidak'}`);
+    return true;
+  } finally {
+    inFlightPunish.delete(lock);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CORE: processMessage
+// ---------------------------------------------------------------------------
+async function processMessage(msg) {
+  if (!msg?.message || !msg.key?.remoteJid) return false;
+
+  const chatId = msg.key.remoteJid;
+  if (!chatId.endsWith('@g.us')) return false;
+  if (msg.key.fromMe) return false;
+  if (msg.messageStubType) return false;
+
+  const inner = unwrapMessage(msg.message);
+  if (inner?.protocolMessage || inner?.reactionMessage || inner?.senderKeyDistributionMessage) return false;
+
+  // FIX: cegah pesan yang sama diproses oleh upsert + history.set + manual scan
+  const msgId = `${chatId}:${msg.key.id}`;
+  if (processedIds.has(msgId)) return false;
+  processedIds.set(msgId, Date.now());
+
+  // batas umur pesan
+  const tsSec = toNumber(msg.messageTimestamp);
+  if (tsSec > 0 && Date.now() - tsSec * 1000 > MAX_MSG_AGE_MS) return false;
+
+  const senderJid = msg.key.participant || msg.participant || msg.key.remoteJid;
+  const senderAlt = msg.key.participantAlt || msg.key.senderPn || null;  // LID <-> nomor
+  const senderName = msg.pushName || jidUser(senderJid);
+
+  if (sameUser(senderJid, botJid)) return false;
+  if (ADMIN_JID && sameUser(senderJid, ADMIN_JID)) return false;
+
+  trackMessage(chatId, senderJid, msg.key);
+  stats.scanned++;
+
+  const text = extractText(msg.message);
+  const urls = extractUrls(text);
+  const hasKeyword = KEYWORD_SCAN && SPAM_KEYWORD_REGEX.test(normalizeForDetection(text));
+
+  // 2. Tidak ada link (dan tidak ada keyword) -> SKIP total
+  if (!urls.length && !hasKeyword) return false;
+
+  // 3. Semua link whitelist & tanpa keyword -> SKIP
+  if (urls.length && !hasKeyword && urls.every(u => isWhitelisted(u.host))) {
+    return false;
+  }
+
+  const ctx = await getSenderContext(chatId, senderJid, senderAlt);
+  if (SKIP_GROUP_ADMINS && ctx.isAdmin) return false;
+
+  console.log(`[Scan] ${senderName} @ ${ctx.subject} | domain: ${urls.map(u => u.host).join(', ') || '-'} | keyword: ${hasKeyword}`);
+
+  // 3b. Kampanye: domain yang sama sudah pernah divonis jahat < 30 menit -> aksi langsung
+  const fp = fingerprintUrls(urls);
+  if (fp && campaignHits.has(fp) && Date.now() - campaignHits.get(fp) < 30 * 60 * 1000) {
+    return punish({
+      chatId, senderJid, senderName, flaggedKey: msg.key,
+      reason: 'link spam yang sama (kampanye berulang lintas pengirim)',
+      allowKick: AUTO_KICK_ENABLED && ctx.botIsAdmin
+    });
+  }
+
+  // 4. Google Safe Browsing
+  const sb = await checkGoogleSafeBrowsing(urls);
+  if (sb.threat) {
+    if (fp) campaignHits.set(fp, Date.now());
+    return punish({
+      chatId, senderJid, senderName, flaggedKey: msg.key,
+      reason: `link berbahaya (Google Safe Browsing: ${sb.reason})`,
+      allowKick: AUTO_KICK_ENABLED && ctx.botIsAdmin   // SB confirmed -> kick walau trusted
+    });
+  }
+  if (!sb.ok) console.log(`[SafeBrowsing] tidak tersedia (${sb.reason}) -> lanjut LLM`);
+
+  // 5. Fallback LLM (termasuk untuk member trusted — TIDAK di-skip lagi)
+  const llm = await analyzeMessageWithLLM(text, senderName, urls);
+  if (!llm.suspicious) {
+    if (!llm.ok) console.log(`[LLM] fail-open (${llm.reason}) -> tidak ada aksi`);
+    return false;
+  }
+
+  if (fp) campaignHits.set(fp, Date.now());
+
+  // Member lama + hanya divonis LLM -> default delete saja, jangan kick (anti false-positive)
+  const allowKick = AUTO_KICK_ENABLED && ctx.botIsAdmin && (!ctx.trusted || KICK_TRUSTED_MEMBER);
+  if (ctx.trusted && !allowKick) {
+    console.log(`[Mod] ${senderName} member lama (>${MEMBER_MAX_AGE_DAYS}d) — hapus tanpa kick.`);
+  }
+
+  return punish({
+    chatId, senderJid, senderName, flaggedKey: msg.key,
+    reason: 'spam / judi / penipuan / promosi tidak diminta (LLM)',
+    allowKick
+  });
+}
+
+// ---------------------------------------------------------------------------
+// QUEUE — supaya handler tidak blocking & tidak ada race condition
+// ---------------------------------------------------------------------------
+const queue = [];
+let queueRunning = false;
+
+function enqueue(msg) {
+  if (queue.length > 500) { queue.shift(); }
+  queue.push(msg);
+  runQueue();
+}
+
+async function runQueue() {
+  if (queueRunning) return;
+  queueRunning = true;
+  try {
+    while (queue.length) {
+      const msg = queue.shift();
+      try { await processMessage(msg); }
+      catch (err) { console.error('[Queue] error:', err.message); }
+    }
+  } finally {
+    queueRunning = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// GARBAGE COLLECTION
+// ---------------------------------------------------------------------------
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, list] of messageHistory) {
+    const valid = list.filter(e => e.ts >= now - HISTORY_MAX_AGE_MS);
+    if (!valid.length) messageHistory.delete(k); else messageHistory.set(k, valid);
+  }
+  for (const [k, ts] of processedIds) if (now - ts > 6 * 60 * 60 * 1000) processedIds.delete(k);
+  for (const [k, ts] of campaignHits) if (now - ts > 60 * 60 * 1000) campaignHits.delete(k);
+  for (const [k, v] of metadataCache) if (now - v.ts > 10 * 60 * 1000) metadataCache.delete(k);
+}, 5 * 60 * 1000).unref?.();
+
+// ---------------------------------------------------------------------------
+// HTTP / WS DASHBOARD (dengan token)
+// ---------------------------------------------------------------------------
+const app = express();
+const server = http.createServer(app);
+const wss = new WebSocket.Server({ noServer: true });
+
+app.use(express.json({ limit: '100kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
+function tokenOk(req) {
+  if (!DASHBOARD_TOKEN) return false;
+  const header = req.headers['authorization'] || '';
+  const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
+  const provided = String(req.query?.token || bearer || req.headers['x-dashboard-token'] || '');
+  if (provided.length !== DASHBOARD_TOKEN.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(DASHBOARD_TOKEN));
+}
+
+// FIX: QR = kredensial login WhatsApp. Tanpa token, QR TIDAK ikut dikirim.
 app.get('/api/status', (req, res) => {
+  const authorized = tokenOk(req);
   res.json({
     status: connectionStatus,
-    user: botUser,
-    qr: qrDataUrl
+    user: botUser ? { id: botUser.id, name: botUser.name } : null,
+    stats,
+    qr: authorized ? qrDataUrl : null,
+    qrAvailable: !!qrDataUrl,
+    authorized
   });
 });
 
-// Manual API endpoint to fetch & scan recent group messages
 app.post('/api/scan-groups', async (req, res) => {
+  if (!tokenOk(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
   if (!sock || connectionStatus !== 'connected') {
-    return res.status(400).json({ success: false, message: 'WhatsApp socket is not connected.' });
+    return res.status(400).json({ success: false, message: 'WhatsApp socket belum connected.' });
   }
-
   try {
-    console.log('[Manual-Scan] Starting manual group scan...');
     const groups = await sock.groupFetchAllParticipating();
-    let totalScanned = 0;
-    let totalDeleted = 0;
-
+    let scanned = 0;
     for (const chatId of Object.keys(groups)) {
-      console.log(`[Manual-Scan] Scanning group: ${groups[chatId].subject} (${chatId})`);
-      const storeMessages = groupMessageStore.get(chatId) || [];
-      for (const msg of storeMessages) {
-        totalScanned++;
-        const deleted = await processMessage(msg);
-        if (deleted) totalDeleted++;
-      }
+      for (const msg of groupMessageStore.get(chatId) || []) { scanned++; enqueue(msg); }
     }
-
-    res.json({
-      success: true,
-      scannedCount: totalScanned,
-      deletedCount: totalDeleted
-    });
+    res.json({ success: true, queued: scanned, note: 'Diproses async; pesan yang sudah pernah dinilai dilewati.' });
   } catch (err) {
-    console.error('[Manual-Scan] Error scanning groups:', err);
     res.status(500).json({ success: false, message: err.message });
   }
 });
 
-// Broadcast status to WebSocket clients
-function broadcastStatus() {
-  const data = JSON.stringify({
-    type: 'status',
-    status: connectionStatus,
-    user: botUser,
-    qr: qrDataUrl
+server.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url, 'http://localhost');
+  const fakeReq = { headers: req.headers, query: { token: url.searchParams.get('token') } };
+  const authorized = tokenOk(fakeReq);
+  wss.handleUpgrade(req, socket, head, ws => {
+    ws.authorized = authorized;
+    wss.emit('connection', ws, req);
   });
-  wss.clients.forEach(client => {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(data);
-    }
-  });
-}
-
-wss.on('connection', (ws) => {
-  ws.send(JSON.stringify({
-    type: 'status',
-    status: connectionStatus,
-    user: botUser,
-    qr: qrDataUrl
-  }));
 });
 
-// Regex pattern to trigger LLM inspection for messages with URLs, contact/wa links, telegram channels, or spam keywords
-const LINK_OR_SPAM_REGEX = /(https?:\/\/|wa\.me\/|chat\.whatsapp\.com\/|t\.me\/|bit\.ly\/|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\/[^\s]*|jual|promo|slot|gacor|pinjol|deposit|followers|bonus|scam|crypto|investasi)/i;
-
-/**
- * Check Google Safe Browsing API for low trust / malicious URLs.
- * Returns true if ANY URL matches MALWARE, SOCIAL_ENGINEERING, UNWANTED_SOFTWARE, POTENTIALLY_HARMFUL_APPLICATION.
- */
-async function checkGoogleSafeBrowsing(urls) {
-  if (!SAFE_BROWSING_API_KEY || !urls || urls.length === 0) {
-    return false;
-  }
-
-  try {
-    const endpoint = `https://safebrowsing.googleapis.com/v4/threatMatches:find?key=${SAFE_BROWSING_API_KEY}`;
-    const threatEntries = urls.map(url => ({ url }));
-
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        client: {
-          clientId: 'aipalclub-autokick-bot',
-          clientVersion: '1.0.0'
-        },
-        threatInfo: {
-          threatTypes: ['MALWARE', 'SOCIAL_ENGINEERING', 'UNWANTED_SOFTWARE', 'POTENTIALLY_HARMFUL_APPLICATION'],
-          platformTypes: ['ANY_PLATFORM'],
-          threatEntryTypes: ['URL'],
-          threatEntries: threatEntries
-        }
-      })
-    });
-
-    if (!res.ok) {
-      console.error(`[SafeBrowsing] API response error (${res.status})`);
-      return false;
-    }
-
-    const data = await res.json();
-    if (data.matches && data.matches.length > 0) {
-      console.log(`[SafeBrowsing] 🚨 Malicious URL threat detected:`, data.matches);
-      return true;
-    }
-    return false;
-  } catch (err) {
-    console.error(`[SafeBrowsing] Failed to connect to Safe Browsing API:`, err.message);
-    return false; // fail-open
-  }
+function statusPayload(authorized) {
+  return JSON.stringify({
+    type: 'status',
+    status: connectionStatus,
+    user: botUser ? { id: botUser.id, name: botUser.name } : null,
+    qr: authorized ? qrDataUrl : null,
+    qrAvailable: !!qrDataUrl,
+    stats
+  });
 }
 
-/**
- * Helper to check if a group participant has been a member longer than MEMBER_MAX_AGE_MS (default 14 days).
- */
-async function isTrustedMember(chatId, senderJid) {
-  if (MEMBER_MAX_AGE_DAYS <= 0) return false;
-
-  try {
-    const metadata = await sock.groupMetadata(chatId);
-    const participant = metadata.participants?.find(p => p.id === senderJid);
-
-    // If joinedAdd is present (seconds timestamp in Baileys), check tenure
-    if (participant && participant.joinedAdd) {
-      const joinedTimestamp = participant.joinedAdd * 1000;
-      const memberAgeMs = Date.now() - joinedTimestamp;
-      if (memberAgeMs >= MEMBER_MAX_AGE_MS) {
-        return true;
-      }
-    }
-  } catch (err) {
-    console.error(`[MemberGuard] Could not fetch group metadata for ${chatId}:`, err.message);
-  }
-  return false;
+function broadcastStatus() {
+  wss.clients.forEach(c => {
+    if (c.readyState === WebSocket.OPEN) c.send(statusPayload(!!c.authorized));
+  });
 }
 
-/**
- * Ask OpenRouter LLM to analyze the message for spam, gambling, phishing, or unsolicited ads.
- * STRICT EVALUATION: Only flag malicious / scam / phishing / gambling / unsolicited promo / spam.
- * Returns true ONLY if suspicious/malicious/spam.
- * Returns false if safe or benign conversation/tech discussion.
- */
-async function analyzeMessageWithLLM(text, senderName) {
-  const prompt = `You are a strict security moderator for a WhatsApp community group.
-Your task is to analyze incoming messages and detect whether a message is SPAM, UNSOLICITED ADVERTISEMENT, SCAM, GAMBLING, PHISHING, MALICIOUS LINK, or UNSOLICITED PROMOTION.
+wss.on('connection', ws => ws.send(statusPayload(!!ws.authorized)));
 
-CATEGORIES OF SPAM / SUSPICIOUS MESSAGES:
-1. Online Gambling / Slot / Casino (e.g. slot gacor, deposit pulsa, bandar judi).
-2. Unsolicited Commercial Spam / Product Ads / Paid Services / Self-promotion (e.g. promo, jual akun, jasa followers, pinjol, bisnis cepat kaya, affiliate spam).
-3. Phishing / Account Stealing / Malware / Fake Job / Money Scams.
-4. Invite Links / Group Promotion / Channel Spam (e.g. t.me links, wa.me links, telegram channel invites, external WhatsApp group links) UNLESS it is related to tech/AI/development.
-
-EVALUATION RULES:
-1. Respond "SUSPICIOUS" if the message matches ANY of the categories above.
-2. Respond "SAFE" if the message is a normal conversation, technical discussion, Q&A, programming help, AI news/discussion, open-source project, GitHub repo, or relevant tech content.
-3. When in doubt on genuine tech discussions, respond "SAFE".
-
-Sender (${senderName}) Message:
-"""
-${text}
-"""
-
-Respond ONLY with a single word: "SAFE" or "SUSPICIOUS".`;
-
-  try {
-    console.log(`[LLM-Check] Sending request to OpenRouter (${OPENROUTER_MODEL})...`);
-    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://github.com/gadingnst/aipalclub-moderator',
-        'X-Title': 'AipalClub Moderator'
-      },
-      body: JSON.stringify({
-        model: OPENROUTER_MODEL,
-        messages: [{ role: 'system', content: prompt }],
-        temperature: 0.1,
-        max_tokens: 30
-      })
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      console.error(`[LLM-Check] OpenRouter API Error (${response.status}):`, errText);
-      notifyAdmin(
-        `⚠️ *Bot Alert*\n────────────\nOpenRouter API error (status ${response.status}) saat analisis link dari *${senderName}*.\nBot fail-open: pesan dianggap SAFE (tidak ada aksi kick).\n\nDetail: ${errText.slice(0, 200)}`
-      );
-      // Safety First: If API fails, default to SAFE to avoid accidental false-positive kicks!
-      return false;
-    }
-
-    const data = await response.json();
-    const reply = data.choices?.[0]?.message?.content?.trim()?.toUpperCase() || '';
-    console.log(`[LLM-Check] LLM Verdict: "${reply}"`);
-
-    return reply.includes('SUSPICIOUS');
-  } catch (err) {
-    console.error(`[LLM-Check] Error connecting to OpenRouter:`, err.message);
-    notifyAdmin(
-      `⚠️ *Bot Alert*\n────────────\nGagal konek ke OpenRouter saat analisis link dari *${senderName}*.\nBot fail-open: pesan dianggap SAFE (tidak ada aksi kick).\n\nError: ${err.message}`
-    );
-    // Safety First: On error, treat as SAFE to prevent accidental kicks
-    return false;
-  }
-}
-
-async function processMessage(msg) {
-  if (!msg || !msg.message) return;
-
-  const chatId = msg.key.remoteJid;
-  const isGroup = chatId.endsWith('@g.us');
-
-  // Only inspect messages in groups and skip messages sent by the bot itself
-  if (!isGroup || msg.key.fromMe) return;
-
-  // Skip messages older than 24 hours to prevent unexpected actions on old history
-  const msgTimeSec = typeof msg.messageTimestamp === 'number'
-    ? msg.messageTimestamp
-    : (msg.messageTimestamp?.low || 0);
-  if (msgTimeSec > 0) {
-    const msgAgeMs = Date.now() - (msgTimeSec * 1000);
-    if (msgAgeMs > 24 * 60 * 60 * 1000) {
-      return;
-    }
-  }
-
-  const senderJid = msg.key.participant || msg.participant || msg.key.remoteJid;
-  const senderName = msg.pushName || senderJid.split('@')[0];
-
-  // Track EVERY message from this sender (not just link ones), so that if
-  // they later get kicked for a suspicious link, all their recent spam
-  // messages can be deleted too - not just the flagged one.
-  trackMessage(chatId, senderJid, msg.key);
-
-  const text =
-    msg.message?.conversation ||
-    msg.message?.extendedTextMessage?.text ||
-    msg.message?.imageMessage?.caption ||
-    msg.message?.videoMessage?.caption ||
-    '';
-
-  // Ignore messages without links or spam keywords completely
-  if (!LINK_OR_SPAM_REGEX.test(text)) return;
-
-  // 1. Guard Member: Skip moderation for trusted long-standing members (> MEMBER_MAX_AGE_DAYS, default 14 days)
-  // Skip member age check if auto-kick is disabled so spam from older accounts still gets deleted
-  if (AUTO_KICK_ENABLED) {
-    const trusted = await isTrustedMember(chatId, senderJid);
-    if (trusted) {
-      console.log(`[Anti-Spam] 🛡️ Member ${senderName} (${senderJid}) is trusted (> ${MEMBER_MAX_AGE_DAYS} days in group). Bypassing check.`);
-      return;
-    }
-  }
-
-  console.log(`[Anti-Spam] Potential link/spam pattern detected in group ${chatId} from ${senderName} (${senderJid}). Analyzing...`);
-
-  // 2. Fast-path: Check Google Safe Browsing API (Low Trust Domain check if URLs are present)
-  const urlsFound = text.match(/(https?:\/\/|wa\.me\/|chat\.whatsapp\.com\/|t\.me\/|bit\.ly\/|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\/[^\s]*)/gi) || [];
-  const isKnownThreat = await checkGoogleSafeBrowsing(urlsFound);
-  let isSuspicious = isKnownThreat;
-
-  // 3. Fallback/Primary: OpenRouter LLM evaluation for spam, slot, scam, or dangerous link
-  if (!isSuspicious) {
-    isSuspicious = await analyzeMessageWithLLM(text, senderName);
-  } else {
-    console.log(`[Anti-Spam] 🚨 URL flagged directly as threat by Google Safe Browsing API!`);
-  }
-
-  if (!isSuspicious) {
-    console.log(`[Anti-Spam] ✅ Message from ${senderName} approved (Safe). No action taken.`);
-    return false;
-  }
-
-  console.log(`[Anti-Spam] 🚨 Message from ${senderName} flagged as MALICIOUS/SCAM/SPAM. Executing action...`);
-
-  // 2. Delete ALL recent messages from this sender in this group (not just the flagged one)
-  let deletedCount = 0;
-  try {
-    // Attempt to delete the single flagged message directly first if it wasn't tracked in memory yet
-    await sock.sendMessage(chatId, { delete: msg.key });
-    deletedCount++;
-  } catch (err) {
-    console.log(`[Anti-Spam] Direct delete failed or already deleted:`, err.message);
-  }
-
-  try {
-    const bulkDeleted = await deleteAllMessagesFromSender(chatId, senderJid);
-    deletedCount += bulkDeleted;
-    console.log(`[Anti-Spam] Deleted ${deletedCount} message(s) total from ${senderName} in ${chatId}`);
-  } catch (err) {
-    console.error(`[Anti-Spam] Failed to bulk-delete messages from ${senderName}:`, err.message);
-  }
-
-  // 3. Conditional Kick vs Delete-only warning
-  if (AUTO_KICK_ENABLED) {
-    try {
-      await sock.groupParticipantsUpdate(chatId, [senderJid], 'remove');
-      console.log(`[Anti-Spam] Kicked ${senderName} (${senderJid}) from ${chatId}`);
-
-      // Notification in group (Kicked)
-      await sock.sendMessage(chatId, {
-        text: `⚠️ *Auto-Moderator Alert*\n────────────\nPengguna *@${senderJid.split('@')[0]}* telah dikeluarkan dari grup karena terdeteksi mengirimkan link berbahaya / judi / penipuan / spam.`,
-        mentions: [senderJid]
-      });
-    } catch (err) {
-      console.error(`[Anti-Spam] Failed to kick user ${senderJid} (Make sure bot is ADMIN):`, err.message);
-      await sock.sendMessage(chatId, {
-        text: `⚠️ *Anti-Link Warning*\n────────────\nPesan dari *@${senderJid.split('@')[0]}* terdeteksi berisi link mencurigakan / spam dan telah dihapus. (Gagal kick: Pastikan Bot dijadikan ADMIN).`,
-        mentions: [senderJid]
-      });
-    }
-  } else {
-    console.log(`[Anti-Spam] AUTO_KICK is disabled. Message removed without kicking ${senderName}.`);
-    await sock.sendMessage(chatId, {
-      text: `⚠️ *Anti-Link Moderation*\n────────────\nPesan dari *@${senderJid.split('@')[0]}* telah dihapus otomatis karena terdeteksi berisi link mencurigakan / judi / penipuan / spam.`,
-      mentions: [senderJid]
-    });
-  }
-
-  return true;
-}
-
+// ---------------------------------------------------------------------------
+// BOT LIFECYCLE
+// ---------------------------------------------------------------------------
 async function startBot() {
-  const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-  const { version } = await fetchLatestBaileysVersion();
+  if (starting) return;          // FIX: dulu reconnect bisa numpuk banyak socket + listener
+  starting = true;
 
-  sock = makeWASocket({
-    version,
-    auth: state,
-    logger: pino({ level: 'silent' }),
-    printQRInTerminal: true
-  });
+  try {
+    if (sock) {
+      try { sock.ev.removeAllListeners(); sock.end?.(undefined); } catch (_) {}
+      sock = null;
+    }
 
-  sock.ev.on('creds.update', saveCreds);
+    const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
+    const { version } = await fetchLatestBaileysVersion();
 
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update;
+    sock = makeWASocket({
+      version,
+      auth: state,
+      logger: pino({ level: 'silent' }),
+      printQRInTerminal: true,
+      syncFullHistory: false,
+      markOnlineOnConnect: false
+    });
 
-    if (qr) {
-      try {
-        qrDataUrl = await QRCode.toDataURL(qr);
-        connectionStatus = 'qr';
-        console.log('[WA-Bot] New QR code generated. Scan via dashboard.');
+    sock.ev.on('creds.update', saveCreds);
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        try {
+          qrDataUrl = await QRCode.toDataURL(qr);
+          connectionStatus = 'qr';
+          console.log('[WA-Bot] QR baru dibuat. Scan lewat dashboard (butuh token).');
+          broadcastStatus();
+        } catch (err) { console.error('[WA-Bot] QR error:', err.message); }
+      }
+
+      if (connection === 'open') {
+        connectionStatus = 'connected';
+        qrDataUrl = null;
+        botUser = sock.user;
+        botJid = sock.user?.id || null;
+        reconnectAttempt = 0;
+        console.log('[WA-Bot] Connected sebagai', botJid);
         broadcastStatus();
-      } catch (err) {
-        console.error('[WA-Bot] Error generating QR data URL:', err);
+
+        try {
+          const groups = await sock.groupFetchAllParticipating();
+          for (const id of Object.keys(groups)) {
+            console.log(`[WA-Bot] Monitoring: ${groups[id].subject} (${id})`);
+          }
+        } catch (e) { console.log('[WA-Bot] gagal list grup:', e.message); }
       }
-    }
 
-    if (connection === 'open') {
-      connectionStatus = 'connected';
-      qrDataUrl = null;
-      botUser = sock.user;
-      console.log('[WA-Bot] WhatsApp connection successfully opened!');
-      console.log('[WA-Bot] Connected as:', botUser.id || botUser.name);
-      broadcastStatus();
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        connectionStatus = 'disconnected';
+        broadcastStatus();
 
-      // Proactively fetch recent group messages on connection to sweep any unread/unread history
-      try {
-        console.log('[Anti-Spam] Proactively scanning active groups for unread/recent spam...');
-        const chats = await sock.groupFetchAllParticipating();
-        for (const groupId of Object.keys(chats)) {
-          // Fetch store or recent messages if supported by socket query
-          console.log(`[Anti-Spam] Active group monitored: ${chats[groupId].subject} (${groupId})`);
+        if (statusCode === DisconnectReason.loggedOut) {
+          console.log('[WA-Bot] Logged out. Hapus folder session lalu restart.');
+          return;
         }
-      } catch (e) {
-        console.log('[Anti-Spam] Active group list fetch error:', e.message);
+        reconnectAttempt++;
+        const delay = Math.min(60_000, 3000 * reconnectAttempt);
+        console.log(`[WA-Bot] Connection closed (${statusCode}). Reconnect dalam ${delay}ms`);
+        setTimeout(() => { starting = false; startBot(); }, delay);
       }
-    }
+    });
 
-    if (connection === 'close') {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      connectionStatus = 'disconnected';
-      console.log(`[WA-Bot] Connection closed. Reason code: ${statusCode}. Reconnecting: ${shouldReconnect}`);
-      broadcastStatus();
+    sock.ev.on('messages.upsert', (m) => {
+      for (const msg of m.messages || []) { trackGroupMessage(msg); enqueue(msg); }
+    });
 
-      if (shouldReconnect) {
-        setTimeout(startBot, 3000);
-      } else {
-        console.log('[WA-Bot] Logged out from WhatsApp. Clear session and restart to generate new QR.');
-      }
-    }
-  });
+    sock.ev.on('messaging-history.set', ({ messages }) => {
+      if (!Array.isArray(messages)) return;
+      console.log(`[WA-Bot] History sync: ${messages.length} pesan`);
+      for (const msg of messages) { trackGroupMessage(msg); enqueue(msg); }
+    });
+  } catch (err) {
+    console.error('[WA-Bot] startBot gagal:', err.message);
+    setTimeout(() => { starting = false; startBot(); }, 10_000);
+    return;
+  }
 
-  // Message Handler for Live Messages & Offline Catch-Up Sync
-  sock.ev.on('messages.upsert', async (m) => {
-    try {
-      if (!m.messages || m.messages.length === 0) return;
-      for (const msg of m.messages) {
-        trackGroupMessage(msg);
-        await processMessage(msg);
-      }
-    } catch (err) {
-      console.error('[Anti-Spam] Error processing messages.upsert:', err);
-    }
-  });
-
-  // History Sync Handler (Processes initial sync history upon connection/deployment)
-  sock.ev.on('messaging-history.set', async ({ messages }) => {
-    try {
-      console.log(`[Anti-Spam] Processing ${messages?.length || 0} initial history/sync messages on startup...`);
-      if (Array.isArray(messages)) {
-        for (const msg of messages) {
-          trackGroupMessage(msg);
-          await processMessage(msg);
-        }
-      }
-    } catch (err) {
-      console.error('[Anti-Spam] Error processing messaging-history.set:', err);
-    }
-  });
+  starting = false;
 }
 
-// Start bot
+// ---------------------------------------------------------------------------
+// BOOT
+// ---------------------------------------------------------------------------
+if (!DASHBOARD_TOKEN) {
+  console.warn('[WARN] DASHBOARD_TOKEN belum di-set: QR & endpoint scan dinonaktifkan dari HTTP. Set token untuk memakai dashboard.');
+}
+if (!SAFE_BROWSING_API_KEY) console.warn('[WARN] SAFE_BROWSING_API_KEY kosong: semua link langsung ke LLM.');
+if (!OPENROUTER_API_KEY) console.warn('[WARN] OPENROUTER_API_KEY kosong: fallback LLM mati (fail-open).');
+if (!ADMIN_NUMBER) console.warn('[WARN] ADMIN_NUMBER kosong: notifikasi admin dimatikan.');
+
 startBot();
 
-// Start HTTP & WS Server
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[Dashboard] Web Dashboard running on http://0.0.0.0:${PORT}`);
+server.listen(PORT, HOST, () => {
+  console.log(`[Dashboard] http://${HOST}:${PORT}`);
 });
+
+process.on('unhandledRejection', err => console.error('[unhandledRejection]', err?.message || err));
+process.on('uncaughtException', err => console.error('[uncaughtException]', err?.message || err));
