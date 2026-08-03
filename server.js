@@ -171,8 +171,8 @@ wss.on('connection', (ws) => {
   }));
 });
 
-// Regex matcher for links
-const LINK_REGEX = /(https?:\/\/|wa\.me\/|chat\.whatsapp\.com\/|t\.me\/|bit\.ly\/|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\/[^\s]*)/i;
+// Regex pattern to trigger LLM inspection for messages with URLs, contact/wa links, telegram channels, or spam keywords
+const LINK_OR_SPAM_REGEX = /(https?:\/\/|wa\.me\/|chat\.whatsapp\.com\/|t\.me\/|bit\.ly\/|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\/[^\s]*|jual|promo|slot|gacor|pinjol|deposit|followers|bonus|scam|crypto|investasi)/i;
 
 /**
  * Check Google Safe Browsing API for low trust / malicious URLs.
@@ -246,23 +246,25 @@ async function isTrustedMember(chatId, senderJid) {
 }
 
 /**
- * Ask OpenRouter LLM to analyze the message containing a link.
- * STRICT EVALUATION: Only flag malicious / scam / phishing / gambling / fake job links.
- * Returns true ONLY if suspicious/malicious.
- * Returns false if safe or benign/general link.
+ * Ask OpenRouter LLM to analyze the message for spam, gambling, phishing, or unsolicited ads.
+ * STRICT EVALUATION: Only flag malicious / scam / phishing / gambling / unsolicited promo / spam.
+ * Returns true ONLY if suspicious/malicious/spam.
+ * Returns false if safe or benign conversation/tech discussion.
  */
-async function analyzeLinkWithLLM(text, senderName) {
-  const prompt = `You are a strict security moderator for a WhatsApp group.
-Your ONLY task is to determine whether the message below containing a link is a MALICIOUS, SCAM, PHISHING, GAMBLING, FAKE JOB, or SUSPICIOUS SPAM link.
+async function analyzeMessageWithLLM(text, senderName) {
+  const prompt = `You are a strict security moderator for a WhatsApp community group.
+Your task is to analyze incoming messages and detect whether a message is SPAM, UNSOLICITED ADVERTISEMENT, SCAM, GAMBLING, PHISHING, MALICIOUS LINK, or UNSOLICITED PROMOTION.
+
+CATEGORIES OF SPAM / SUSPICIOUS MESSAGES:
+1. Online Gambling / Slot / Casino (e.g. slot gacor, deposit pulsa, bandar judi).
+2. Unsolicited Commercial Spam / Product Ads / Paid Services / Self-promotion (e.g. promo, jual akun, jasa followers, pinjol, bisnis cepat kaya, affiliate spam).
+3. Phishing / Account Stealing / Malware / Fake Job / Money Scams.
+4. Invite Links / Group Promotion / Channel Spam (e.g. t.me links, wa.me links, telegram channel invites, external WhatsApp group links) UNLESS it is related to tech/AI/development.
 
 EVALUATION RULES:
-1. Respond "SAFE" if the link is a legitimate URL, general reference, technical documentation, social media post, repo, tool, article, or harmless casual link.
-2. Respond "SAFE" if the link or message is related to technology, software, programming, Artificial Intelligence (AI), IT tools, GitHub, documentation, open source, or tech topics. NEVER flag technology or AI links under any circumstances. When in doubt, respond "SAFE" to avoid false positives and accidental kicks.
-3. Respond "SUSPICIOUS" ONLY IF the link is clearly related to:
-   - Online Gambling / Slot / Casino (e.g., slot gacor, judi online)
-   - Phishing / Account credential stealing / Malware / Fraudulent schemes
-   - Fake Job Scam / Unsolicited financial scam / Money multiplier / Fake giveaway
-   - Malicious URL shortener spam / Dangerous suspicious domain
+1. Respond "SUSPICIOUS" if the message matches ANY of the categories above.
+2. Respond "SAFE" if the message is a normal conversation, technical discussion, Q&A, programming help, AI news/discussion, open-source project, GitHub repo, or relevant tech content.
+3. When in doubt on genuine tech discussions, respond "SAFE".
 
 Sender (${senderName}) Message:
 """
@@ -392,28 +394,28 @@ async function startBot() {
         msg.message?.videoMessage?.caption ||
         '';
 
-      // Ignore messages without links completely
-      if (!LINK_REGEX.test(text)) return;
+      // Ignore messages without links or spam keywords completely
+      if (!LINK_OR_SPAM_REGEX.test(text)) return;
 
-      // 1. Guard Member: Skip link moderation for trusted long-standing members (> MEMBER_MAX_AGE_DAYS, default 14 days)
+      // 1. Guard Member: Skip moderation for trusted long-standing members (> MEMBER_MAX_AGE_DAYS, default 14 days)
       const trusted = await isTrustedMember(chatId, senderJid);
       if (trusted) {
-        console.log(`[Anti-Link] 🛡️ Member ${senderName} (${senderJid}) is trusted (> ${MEMBER_MAX_AGE_DAYS} days in group). Bypassing link check.`);
+        console.log(`[Anti-Spam] 🛡️ Member ${senderName} (${senderJid}) is trusted (> ${MEMBER_MAX_AGE_DAYS} days in group). Bypassing check.`);
         return;
       }
 
-      console.log(`[Anti-Link] Link detected in group ${chatId} from ${senderName} (${senderJid}). Analyzing...`);
+      console.log(`[Anti-Spam] Potential link/spam pattern detected in group ${chatId} from ${senderName} (${senderJid}). Analyzing...`);
 
-      // 2. Fast-path: Check Google Safe Browsing API (Low Trust Domain check)
-      const urlsFound = text.match(LINK_REGEX) || [];
+      // 2. Fast-path: Check Google Safe Browsing API (Low Trust Domain check if URLs are present)
+      const urlsFound = text.match(/(https?:\/\/|wa\.me\/|chat\.whatsapp\.com\/|t\.me\/|bit\.ly\/|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}\/[^\s]*)/gi) || [];
       const isKnownThreat = await checkGoogleSafeBrowsing(urlsFound);
       let isSuspicious = isKnownThreat;
 
-      // 3. If not caught by Safe Browsing API, fallback to OpenRouter LLM strict evaluation
+      // 3. Fallback/Primary: OpenRouter LLM evaluation for spam, slot, scam, or dangerous link
       if (!isSuspicious) {
-        isSuspicious = await analyzeLinkWithLLM(text, senderName);
+        isSuspicious = await analyzeMessageWithLLM(text, senderName);
       } else {
-        console.log(`[Anti-Link] 🚨 URL flagged directly as threat by Google Safe Browsing API!`);
+        console.log(`[Anti-Spam] 🚨 URL flagged directly as threat by Google Safe Browsing API!`);
       }
 
       if (!isSuspicious) {
