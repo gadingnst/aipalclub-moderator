@@ -6,7 +6,9 @@
  * ALUR MODERASI (sesuai ekspektasi):
  *   1. Setiap pesan masuk  -> ekstrak URL (termasuk domain telanjang: "ferodctyl.com/kmp", "wa.me/xxx")
  *   2. Tidak ada URL       -> skip (kecuali KEYWORD_SCAN=true, lalu keyword spam ikut dicek LLM)
+ *   2b. Ada URL blacklisted -> aksi langsung (delete + kick), tanpa SB/LLM
  *   3. Semua URL whitelist -> skip
+ *   3a. Member trusted (tenure lama) -> skip moderasi
  *   4. Google Safe Browsing -> THREAT  -> aksi langsung (delete + kick), tanpa LLM
  *   5. SB bersih ATAU SB gagal/no-key -> fallback LLM check
  *   6. Member "trusted" (tenure lama) -> TIDAK di-skip, tetap lewat LLM, tapi
@@ -34,7 +36,7 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const SESSION_DIR = process.env.SESSION_DIR || path.join(__dirname, 'session');
 
-const AUTO_KICK_ENABLED = (process.env.AUTO_KICK || 'false').toLowerCase() === 'true';
+const AUTO_KICK_ENABLED = (process.env.AUTO_KICK || 'true').toLowerCase() === 'true';
 const KEYWORD_SCAN = (process.env.KEYWORD_SCAN || 'true').toLowerCase() === 'true';
 const SKIP_GROUP_ADMINS = (process.env.SKIP_GROUP_ADMINS || 'true').toLowerCase() === 'true';
 const KICK_TRUSTED_MEMBER = (process.env.KICK_TRUSTED_MEMBER || 'false').toLowerCase() === 'true';
@@ -69,6 +71,19 @@ const WHITELIST = new Set(
   (process.env.DOMAIN_WHITELIST || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
     .concat(DEFAULT_WHITELIST)
 );
+
+// Domains that are always blocked (suffix match: exact + all subdomains)
+const DEFAULT_BLACKLIST = [
+  'ferodctyl.com'
+];
+const BLACKLIST = (
+  (process.env.DOMAIN_BLACKLIST || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)
+).concat(DEFAULT_BLACKLIST);
+
+function isDomainBlacklisted(hostname) {
+  hostname = hostname.toLowerCase();
+  return BLACKLIST.some(domain => hostname === domain || hostname.endsWith('.' + domain));
+}
 
 // Host yang otomatis dianggap high-risk -> wajib lewat LLM, whitelist diabaikan
 const HIGH_RISK_HOSTS = new Set([
@@ -609,6 +624,18 @@ async function processMessage(msg) {
   // 2. Tidak ada link (dan tidak ada keyword) -> SKIP total
   if (!urls.length && !hasKeyword) return false;
 
+  // 2b. Blacklist check — before whitelist, suffix match, auto punish
+  const blacklistedUrls = urls.filter(u => isDomainBlacklisted(u.host));
+  if (blacklistedUrls.length) {
+    const ctx = await getSenderContext(chatId, senderJid, senderAlt);
+    if (SKIP_GROUP_ADMINS && ctx.isAdmin) return false;
+    return punish({
+      chatId, senderJid, senderName, flaggedKey: msg.key,
+      reason: `domain blacklisted (${blacklistedUrls.map(u => u.host).join(', ')})`,
+      allowKick: AUTO_KICK_ENABLED && ctx.botIsAdmin
+    });
+  }
+
   // 3. Semua link whitelist & tanpa keyword -> SKIP
   if (urls.length && !hasKeyword && urls.every(u => isWhitelisted(u.host))) {
     return false;
@@ -616,6 +643,12 @@ async function processMessage(msg) {
 
   const ctx = await getSenderContext(chatId, senderJid, senderAlt);
   if (SKIP_GROUP_ADMINS && ctx.isAdmin) return false;
+
+  // 3a. Trusted member (>= configured days) -> skip moderasi
+  if (ctx.trusted) {
+    console.log(`[Mod] ${senderName} trusted member (>=${MEMBER_MAX_AGE_DAYS}d) — skipping moderation.`);
+    return false;
+  }
 
   console.log(`[Scan] ${senderName} @ ${ctx.subject} | domain: ${urls.map(u => u.host).join(', ') || '-'} | keyword: ${hasKeyword}`);
 
