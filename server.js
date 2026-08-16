@@ -774,12 +774,16 @@ app.post('/api/scan-groups', async (req, res) => {
     return res.status(400).json({ success: false, message: 'WhatsApp socket belum connected.' });
   }
   try {
+    if (req.body?.force) {
+      processedIds.clear();
+      console.log('[WA-Bot] processedIds cleared via force rescan endpoint.');
+    }
     const groups = await sock.groupFetchAllParticipating();
     let scanned = 0;
     for (const chatId of Object.keys(groups)) {
       for (const msg of groupMessageStore.get(chatId) || []) { scanned++; enqueue(msg); }
     }
-    res.json({ success: true, queued: scanned, note: 'Diproses async; pesan yang sudah pernah dinilai dilewati.' });
+    res.json({ success: true, queued: scanned, note: req.body?.force ? 'Force rescan diproses async.' : 'Diproses async; pesan yang sudah pernah dinilai dilewati.' });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -793,6 +797,78 @@ server.on('upgrade', (req, socket, head) => {
     ws.authorized = authorized;
     wss.emit('connection', ws, req);
   });
+});
+
+app.get('/api/recent-messages', async (req, res) => {
+  if (!tokenOk(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+  if (!sock || connectionStatus !== 'connected') {
+    return res.status(400).json({ success: false, message: 'WhatsApp socket belum connected.' });
+  }
+  try {
+    const result = {};
+    for (const [chatId, msgs] of groupMessageStore.entries()) {
+      result[chatId] = msgs.slice(-5).map(m => ({
+        id: m.key.id,
+        participant: m.key.participant || m.participant || m.key.remoteJid,
+        pushName: m.pushName,
+        text: extractText(m.message),
+        timestamp: m.messageTimestamp
+      }));
+    }
+    res.json({ success: true, data: result });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+app.post('/api/manual-kick', async (req, res) => {
+  if (!tokenOk(req)) return res.status(401).json({ success: false, message: 'Unauthorized' });
+  if (!sock || connectionStatus !== 'connected') {
+    return res.status(400).json({ success: false, message: 'WhatsApp socket belum connected.' });
+  }
+  const { chatId, participant, reason = 'domain blacklisted (ferodctyl.com)' } = req.body || {};
+  if (!chatId || !participant) {
+    return res.status(400).json({ success: false, message: 'chatId & participant required' });
+  }
+  try {
+    const jid = normalizeToJid(participant);
+    const hKey = `${chatId}:${jid}`;
+    const tracked = (messageHistory.get(hKey) || []).map(e => e.key);
+    
+    // Cari pesan pengirim di groupMessageStore jika ada
+    const msgsInStore = (groupMessageStore.get(chatId) || []).filter(m => sameUser(m.key?.participant || m.participant, jid)).map(m => m.key);
+    const allKeys = [...tracked, ...msgsInStore];
+    
+    let deleted = 0;
+    if (allKeys.length > 0) {
+      deleted = await deleteMessages(chatId, allKeys);
+      messageHistory.delete(hKey);
+    } else {
+      deleted = 1; // Default fallback count untuk laporan manual
+    }
+
+    let kicked = false;
+    try {
+      await sock.groupParticipantsUpdate(chatId, [jid], 'remove');
+      kicked = true;
+      stats.kicked++;
+    } catch (err) {
+      console.log('[Manual-Kick] groupParticipantsUpdate notice:', err.message);
+    }
+
+    const tag = `@${jidUser(jid)}`;
+    const body = `⚠️ *Auto-Moderator*\n────────────\n${tag} dikeluarkan dari grup: terdeteksi ${reason}.\n${deleted} pesan dihapus.`;
+
+    try {
+      await sock.sendMessage(chatId, { text: body, mentions: [jid] });
+    } catch (err) {
+      console.error('[Manual-Kick] gagal kirim notifikasi grup:', err.message);
+    }
+
+    res.json({ success: true, kicked, deleted, message: `Manual kick & notice sent for ${jid} in ${chatId}` });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
 });
 
 function statusPayload(authorized) {
